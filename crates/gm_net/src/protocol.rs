@@ -72,6 +72,12 @@ pub struct Snapshot {
     pub world_name: String,
     /// Whether the world is 3D (otherwise 2D).
     pub three_d: bool,
+    /// Whether the world has solid ground at height 0.
+    pub ground: bool,
+    /// Which generator builds the world's content (see gm_worldgen); visitors rebuild it.
+    pub generator: u8,
+    /// The generator's seed.
+    pub seed: u32,
     /// The world's speed limit in m/s.
     pub speed_limit: f32,
     /// The recipient's own player id.
@@ -285,7 +291,9 @@ impl Msg {
                 w.u64(s.tick);
                 w.u32(s.world);
                 w.str(&s.world_name);
-                w.u8(s.three_d as u8);
+                w.u8(s.three_d as u8 | (s.ground as u8) << 1);
+                w.u8(s.generator);
+                w.u32(s.seed);
                 w.f32(s.speed_limit);
                 w.u32(s.you);
                 let ships = &s.ships[..s.ships.len().min(MAX_SHIPS)];
@@ -364,7 +372,13 @@ impl Msg {
                 let tick = r.u64()?;
                 let world = r.u32()?;
                 let world_name = r.str()?;
-                let three_d = r.u8()? != 0;
+                let flags = r.u8()?;
+                if flags > 3 {
+                    return None;
+                }
+                let (three_d, ground) = (flags & 1 != 0, flags & 2 != 0);
+                let generator = r.u8()?;
+                let seed = r.u32()?;
                 let speed_limit = r.f32()?;
                 let you = r.u32()?;
                 let n = r.u8()? as usize;
@@ -393,6 +407,9 @@ impl Msg {
                     world,
                     world_name,
                     three_d,
+                    ground,
+                    generator,
+                    seed,
                     speed_limit,
                     you,
                     ships,
@@ -459,6 +476,9 @@ mod tests {
                 world: 0,
                 world_name: "universe".into(),
                 three_d: true,
+                ground: true,
+                generator: 1,
+                seed: 77,
                 speed_limit: 10_000.0,
                 you: 2,
                 ships: (0..MAX_SHIPS as u32).map(ship).collect(),

@@ -7,6 +7,8 @@
 
 use glam::DVec3;
 
+pub mod traits;
+
 /// How a world moves things.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhysicsModel {
@@ -32,7 +34,7 @@ pub enum Dimensions {
 pub enum GravityMode {
     /// No gravity.
     Off,
-    /// Constant pull along -y, like standing on a planet.
+    /// Constant pull downward (-z in 3D worlds, -y in 2D worlds), like standing on a planet.
     Uniform,
     /// Bodies attract each other. Not simulated in the starter yet.
     NBody,
@@ -61,6 +63,8 @@ pub struct Laws {
     pub collisions: bool,
     /// Whether momentum is kept when no force acts.
     pub conserve_momentum: bool,
+    /// Whether there's solid ground at height 0 that things land and bounce on.
+    pub ground: bool,
 }
 
 impl Laws {
@@ -77,6 +81,7 @@ impl Laws {
             restitution: 0.5,
             collisions: true,
             conserve_momentum: true,
+            ground: false,
         }
     }
 
@@ -93,6 +98,7 @@ impl Laws {
             restitution: 0.0,
             collisions: true,
             conserve_momentum: false,
+            ground: false,
         }
     }
 
@@ -109,6 +115,7 @@ impl Laws {
             restitution: 0.0,
             collisions: true,
             conserve_momentum: false,
+            ground: true,
         }
     }
 
@@ -125,6 +132,7 @@ impl Laws {
             restitution: 0.8,
             collisions: true,
             conserve_momentum: true,
+            ground: false,
         }
     }
 

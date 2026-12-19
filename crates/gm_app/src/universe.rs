@@ -1,14 +1,26 @@
-//! The universe: worlds in a tree, each with its own laws and its own slice of the budget.
-//! Visitors from other players live in whichever world they joined and are charged to it.
+//! The universe: worlds in a tree, each with its own laws, its own generated content and its
+//! own slice of the budget. Visitors from other players live in whichever world they joined
+//! and are charged to it.
 
+use glam::DVec3;
 use gm_governor::{BudgetError, BudgetId, BudgetTree, Quota};
-use gm_laws::{HardLimits, LawRanges, Laws, Violation};
+use gm_laws::{traits, HardLimits, LawRanges, Laws, Violation};
 use gm_math::WorldPos;
+use gm_model::{next_seed, WorldSpec, EXAMPLES};
 use gm_physics::{Body, Controls, Handling};
+use gm_worldgen::{generate, Content};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// A world handle. Same as its budget node.
 pub type WorldId = BudgetId;
+
+/// How many loose rocks each world gets, so its laws are visible.
+pub const PROPS: usize = 18;
+/// Collision radius of a ship in metres.
+pub const SHIP_RADIUS: f64 = 3.0;
+/// Collision radius of a loose rock in metres.
+pub const PROP_RADIUS: f64 = 2.0;
 
 /// What one visitor costs the world they're in.
 const VISITOR_MEMORY: u64 = 1 << 20;
@@ -20,17 +32,34 @@ pub struct RemoteShip {
     pub controls: Controls,
 }
 
-/// One world: laws, the ranges its parent allows, the local player's ship, and visitors.
+/// One world.
 pub struct World {
     pub name: String,
     /// Stable id used on the network.
     pub net_id: u32,
+    /// Traits plus content recipe: the whole description of the world.
+    pub spec: WorldSpec,
+    /// True once someone has fine-tuned the laws by hand on top of the traits.
+    pub custom: bool,
     pub laws: Laws,
     pub ranges: LawRanges,
     pub limits: HardLimits,
+    /// Solid content, regenerated from `spec.recipe` whenever it changes.
+    pub content: Arc<Content>,
     pub ship: Body,
+    /// Loose rocks that obey the world's laws.
+    pub props: Vec<Body>,
     pub visitors: BTreeMap<u32, RemoteShip>,
     pub violations: HashMap<Violation, u64>,
+}
+
+/// What changed when a spec was applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The parent world's limits capped something.
+    pub capped: bool,
+    /// The content was regenerated (new generator or seed).
+    pub regenerated: bool,
 }
 
 /// All worlds and their budgets.
@@ -39,6 +68,110 @@ pub struct Universe {
     root: WorldId,
     worlds: HashMap<WorldId, World>,
     next_number: u32,
+}
+
+fn place(at: DVec3) -> WorldPos {
+    WorldPos::from_metres([at.x, at.y, at.z]).unwrap_or(WorldPos::ORIGIN)
+}
+
+fn home_ship(content: &Content) -> Body {
+    let mut ship = Body::at(place(content.spawn));
+    ship.orientation = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    ship
+}
+
+/// Where a visitor's ship appears: next to the spawn point, spread out by id.
+fn visitor_ship(content: &Content, id: u32) -> Body {
+    let offset = 12.0 * ((id % 16) as f64 + 1.0);
+    let x = content.spawn.x + offset;
+    let z = content.height_at(x, content.spawn.y).unwrap_or(0.0) + 6.0;
+    let mut ship = Body::at(place(DVec3::new(
+        x,
+        content.spawn.y,
+        z.max(content.spawn.z),
+    )));
+    ship.orientation = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    ship
+}
+
+/// Scatters rocks around the spawn point, above whatever is there. Deterministic per world.
+fn spawn_props(content: &Content, seed: u32) -> Vec<Body> {
+    let mut rng = gm_worldgen::noise::Rng::new(seed, 99);
+    (0..PROPS)
+        .map(|_| {
+            let x = content.spawn.x + rng.range(-120.0, 120.0);
+            let y = content.spawn.y + rng.range(-120.0, 120.0);
+            let floor = content.height_at(x, y).unwrap_or(0.0);
+            let z = floor + rng.range(15.0, 70.0);
+            let mut b = Body::at(place(DVec3::new(x, y, z)));
+            b.vel = DVec3::new(
+                rng.range(-2.0, 2.0),
+                rng.range(-2.0, 2.0),
+                rng.range(-2.0, 2.0),
+            );
+            b.orientation = glam::DQuat::from_euler(
+                glam::EulerRot::XYZ,
+                rng.range(0.0, 6.3),
+                rng.range(0.0, 6.3),
+                rng.range(0.0, 6.3),
+            );
+            b
+        })
+        .collect()
+}
+
+fn new_world(name: &str, net_id: u32, spec: WorldSpec, ranges: LawRanges) -> World {
+    let mut laws = traits::compose(&spec.traits);
+    laws.clamp_to(&ranges);
+    let content = Arc::new(generate(spec.recipe));
+    World {
+        name: name.to_string(),
+        net_id,
+        ship: home_ship(&content),
+        props: spawn_props(&content, net_id ^ spec.recipe.seed),
+        spec,
+        custom: false,
+        laws,
+        ranges,
+        limits: HardLimits::default(),
+        content,
+        visitors: BTreeMap::new(),
+        violations: HashMap::new(),
+    }
+}
+
+/// The world a new universe starts in: the first example.
+pub fn starting_spec() -> WorldSpec {
+    use gm_model::WorldModel;
+    let ex = &EXAMPLES[0];
+    let mut spec = gm_model::apply(
+        &WorldSpec::default(),
+        &gm_model::KeywordModel.interpret(ex.prompt),
+    );
+    spec.recipe.seed = ex.seed;
+    spec
+}
+
+/// One body's tick: controls, laws, then collision with the world's content.
+#[allow(clippy::too_many_arguments)]
+fn advance(
+    body: &mut Body,
+    controls: Option<&Controls>,
+    radius: f64,
+    laws: &Laws,
+    limits: &HardLimits,
+    content: &Content,
+    violations: &mut HashMap<Violation, u64>,
+    dt: f64,
+) {
+    let input = match controls {
+        Some(c) => gm_physics::pilot(body, laws, c, &Handling::default(), dt),
+        None => DVec3::ZERO,
+    };
+    for v in gm_physics::step(body, laws, limits, input, dt) {
+        *violations.entry(v).or_insert(0) += 1;
+    }
+    gm_physics::collide(body, laws, content, radius);
 }
 
 impl Universe {
@@ -51,16 +184,12 @@ impl Universe {
             child_worlds: 64,
             remaining_depth: 8,
         };
-        let (budgets, root) = BudgetTree::new("universe", root_quota);
+        let (mut budgets, root) = BudgetTree::new("universe", root_quota);
+        let _ = budgets.charge(root, 1024 * (PROPS as u64 + 1), PROPS as u64 + 1);
         let mut worlds = HashMap::new();
         worlds.insert(
             root,
-            new_world(
-                "universe",
-                0,
-                Laws::realistic_space(),
-                LawRanges::everything(),
-            ),
+            new_world("universe", 0, starting_spec(), LawRanges::everything()),
         );
         Self {
             budgets,
@@ -94,6 +223,91 @@ impl Universe {
             .map(|(id, _)| *id)
     }
 
+    /// Applies a new description to a world: rebuilds its laws from the traits (clearing hand
+    /// tweaks), and regenerates its content if the recipe changed.
+    pub fn apply_spec(&mut self, id: WorldId, spec: WorldSpec) -> Applied {
+        let Some(w) = self.worlds.get_mut(&id) else {
+            return Applied::default();
+        };
+        let regenerated = spec.recipe != w.spec.recipe;
+        w.spec = spec;
+        w.custom = false;
+        w.laws = traits::compose(&w.spec.traits);
+        let capped = w.laws.clamp_to(&w.ranges);
+        if regenerated {
+            w.content = Arc::new(generate(w.spec.recipe));
+            w.ship = home_ship(&w.content);
+            w.props = spawn_props(&w.content, w.net_id ^ w.spec.recipe.seed);
+            w.violations.clear();
+            let content = w.content.clone();
+            for (vid, v) in w.visitors.iter_mut() {
+                v.ship = visitor_ship(&content, *vid);
+            }
+        }
+        Applied {
+            capped,
+            regenerated,
+        }
+    }
+
+    /// Puts the ship back at the spawn point and scatters fresh rocks.
+    pub fn reset_world(&mut self, id: WorldId) {
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.ship = home_ship(&w.content);
+            w.props = spawn_props(&w.content, w.net_id ^ w.spec.recipe.seed);
+            w.violations.clear();
+        }
+    }
+
+    /// Advances one tick. The local ship flies in `selected` with `own` controls. Every
+    /// visitor flies in their world under that world's laws. Rocks move in active worlds:
+    /// the selected one and any world with visitors.
+    pub fn tick(&mut self, selected: WorldId, own: &Controls, dt: f64) {
+        for (id, w) in self.worlds.iter_mut() {
+            let active = *id == selected || !w.visitors.is_empty();
+            if !active {
+                continue;
+            }
+            let (laws, limits, content) = (w.laws, w.limits, w.content.clone());
+            if *id == selected {
+                advance(
+                    &mut w.ship,
+                    Some(own),
+                    SHIP_RADIUS,
+                    &laws,
+                    &limits,
+                    &content,
+                    &mut w.violations,
+                    dt,
+                );
+            }
+            for v in w.visitors.values_mut() {
+                advance(
+                    &mut v.ship,
+                    Some(&v.controls),
+                    SHIP_RADIUS,
+                    &laws,
+                    &limits,
+                    &content,
+                    &mut w.violations,
+                    dt,
+                );
+            }
+            for p in &mut w.props {
+                advance(
+                    p,
+                    None,
+                    PROP_RADIUS,
+                    &laws,
+                    &limits,
+                    &content,
+                    &mut w.violations,
+                    dt,
+                );
+            }
+        }
+    }
+
     /// Depth-first list of (world, depth) for drawing the tree.
     pub fn walk(&self) -> Vec<(WorldId, usize)> {
         let mut out = Vec::new();
@@ -107,14 +321,7 @@ impl Universe {
         out
     }
 
-    /// Fraction of this world's child-world slots in use, if it has any.
-    pub fn slots_used_fraction(&self, id: WorldId) -> Option<f32> {
-        let q = self.budgets.quota(id)?;
-        let free = self.budgets.available(id).ok()?;
-        (q.child_worlds > 0).then(|| 1.0 - free.child_worlds as f32 / q.child_worlds as f32)
-    }
-
-    /// Adds a child world with half of the parent's free child slots and inherited laws.
+    /// Adds a child world. It inherits its parent's traits and generator with a new seed.
     pub fn add_child(&mut self, parent: WorldId) -> Result<WorldId, BudgetError> {
         let free = self.budgets.available(parent)?;
         let want = Quota {
@@ -130,11 +337,13 @@ impl Universe {
         self.next_number += 1;
         let parent_world = &self.worlds[&parent];
         let ranges = parent_world.ranges.for_child(&parent_world.laws);
-        let mut laws = parent_world.laws;
-        laws.clamp_to(&ranges);
+        let mut spec = parent_world.spec.clone();
+        spec.recipe.seed = next_seed(spec.recipe.seed.wrapping_add(net_id));
         self.worlds
-            .insert(id, new_world(&name, net_id, laws, ranges));
-        let _ = self.budgets.charge(id, 1024, 1); // the local ship
+            .insert(id, new_world(&name, net_id, spec, ranges));
+        let _ = self
+            .budgets
+            .charge(id, 1024 * (PROPS as u64 + 1), PROPS as u64 + 1);
         Ok(id)
     }
 
@@ -157,8 +366,8 @@ impl Universe {
         let root = self.root;
         for (vid, mut v) in displaced {
             if self.budgets.charge(root, VISITOR_MEMORY, 1).is_ok() {
-                v.ship = spawn_ship(vid);
                 if let Some(w) = self.worlds.get_mut(&root) {
+                    v.ship = visitor_ship(&w.content, vid);
                     w.visitors.insert(vid, v);
                 }
             }
@@ -178,11 +387,12 @@ impl Universe {
         }
         self.budgets.charge(world, VISITOR_MEMORY, 1)?;
         if let Some(w) = self.worlds.get_mut(&world) {
+            let ship = visitor_ship(&w.content, id);
             w.visitors.insert(
                 id,
                 RemoteShip {
                     name,
-                    ship: spawn_ship(id),
+                    ship,
                     controls: Controls::default(),
                 },
             );
@@ -226,8 +436,8 @@ impl Universe {
             .and_then(|w| w.visitors.remove(&id))
             .ok_or(BudgetError::NotFound)?;
         self.budgets.refund(from, VISITOR_MEMORY, 1);
-        v.ship = spawn_ship(id);
         if let Some(w) = self.worlds.get_mut(&to) {
+            v.ship = visitor_ship(&w.content, id);
             w.visitors.insert(id, v);
         }
         Ok(())
@@ -243,61 +453,107 @@ impl Universe {
         }
     }
 
-    /// Moves every visitor's ship one tick under its world's laws. Any world with a visitor
-    /// in it is active, even if the local player is elsewhere.
-    pub fn step_visitors(&mut self, dt: f64) {
-        for w in self.worlds.values_mut() {
-            for v in w.visitors.values_mut() {
-                let input =
-                    gm_physics::pilot(&mut v.ship, &w.laws, &v.controls, &Handling::default(), dt);
-                for violation in gm_physics::step(&mut v.ship, &w.laws, &w.limits, input, dt) {
-                    *w.violations.entry(violation).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
     /// Total visitors across all worlds.
     pub fn visitor_count(&self) -> usize {
         self.worlds.values().map(|w| w.visitors.len()).sum()
     }
 }
 
-/// Where a visitor's ship appears: spread out near the origin so ships don't overlap.
-fn spawn_ship(id: u32) -> Body {
-    let offset = 25.0 * ((id % 16) as f64 + 1.0);
-    let mut ship = Body::at(WorldPos::from_metres([offset, 0.0, 0.0]).unwrap_or(WorldPos::ORIGIN));
-    ship.orientation = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
-    ship
-}
-
-fn new_world(name: &str, net_id: u32, laws: Laws, ranges: LawRanges) -> World {
-    let mut ship = Body::at(WorldPos::ORIGIN);
-    ship.orientation = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
-    World {
-        name: name.to_string(),
-        net_id,
-        laws,
-        ranges,
-        limits: HardLimits::default(),
-        ship,
-        visitors: BTreeMap::new(),
-        violations: HashMap::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gm_worldgen::{Kind, Recipe};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    fn spec(text: &str) -> WorldSpec {
+        use gm_model::WorldModel;
+        gm_model::apply(
+            &WorldSpec::default(),
+            &gm_model::KeywordModel.interpret(text),
+        )
+    }
 
     #[test]
-    fn children_inherit_a_lower_speed_limit() {
+    fn a_new_universe_starts_in_the_block_world() {
+        let u = Universe::new();
+        let w = u.world(u.root()).unwrap();
+        assert_eq!(w.spec.recipe.kind, Kind::Blocks);
+        assert!(!w.content.faces.is_empty());
+        assert!(w.laws.ground);
+    }
+
+    #[test]
+    fn children_inherit_traits_and_a_lower_speed_limit() {
         let mut u = Universe::new();
         let root = u.root();
-        u.world_mut(root).unwrap().laws = Laws::arcade_2d();
+        u.apply_spec(root, spec("2d arcade slow zero-g"));
         let child = u.add_child(root).unwrap();
         let c = u.world(child).unwrap();
-        assert!(c.laws.speed_limit <= Laws::arcade_2d().speed_limit);
+        assert!(c.spec.traits.contains(&"2d"));
+        let mut faster = c.spec.clone();
+        traits::add(&mut faster.traits, "insane");
+        assert!(u.apply_spec(child, faster).capped);
+        let parent_limit = u.world(root).unwrap().laws.speed_limit;
+        assert!(u.world(child).unwrap().laws.speed_limit <= parent_limit);
+    }
+
+    #[test]
+    fn the_ship_lands_on_the_blocks_and_stays_above_them() {
+        let mut u = Universe::new();
+        let root = u.root();
+        for _ in 0..600 {
+            u.tick(root, &Controls::default(), DT);
+        }
+        let w = u.world(root).unwrap();
+        let p = w.ship.pos.offset_from(&WorldPos::ORIGIN);
+        let floor = w.content.height_at(p[0], p[1]).unwrap_or(0.0);
+        assert!(
+            p[2] >= floor + SHIP_RADIUS - 0.5,
+            "ship at {} below floor {floor}",
+            p[2]
+        );
+        assert!(
+            w.ship.vel.length() < 1.0,
+            "ship should settle, moving at {}",
+            w.ship.vel.length()
+        );
+    }
+
+    #[test]
+    fn rocks_fall_and_settle_on_the_terrain() {
+        let mut u = Universe::new();
+        let root = u.root();
+        u.apply_spec(root, spec("hills with heavy gravity, sticky"));
+        for _ in 0..1500 {
+            u.tick(root, &Controls::default(), DT);
+        }
+        let w = u.world(root).unwrap();
+        for p in &w.props {
+            let o = p.pos.offset_from(&WorldPos::ORIGIN);
+            let floor = w.content.height_at(o[0], o[1]).unwrap_or(0.0);
+            assert!(o[2] >= floor - 0.5, "rock fell through: {} < {floor}", o[2]);
+            assert!(
+                o[2] <= floor + PROP_RADIUS + 3.0,
+                "rock still floating at {}",
+                o[2] - floor
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_recipe_regenerates_and_respawns() {
+        let mut u = Universe::new();
+        let root = u.root();
+        let mut s = u.world(root).unwrap().spec.clone();
+        assert!(!u.apply_spec(root, s.clone()).regenerated);
+        s.recipe = Recipe {
+            kind: Kind::City,
+            seed: 3,
+        };
+        let a = u.apply_spec(root, s);
+        assert!(a.regenerated);
+        assert_eq!(u.world(root).unwrap().content.recipe.kind, Kind::City);
     }
 
     #[test]
@@ -339,7 +595,7 @@ mod tests {
     fn visitors_fly_under_the_host_world_laws() {
         let mut u = Universe::new();
         let root = u.root();
-        u.world_mut(root).unwrap().laws = Laws::arcade_2d();
+        u.apply_spec(root, spec("empty 2d arcade slow"));
         u.add_visitor(root, 7, "guest".into()).unwrap();
         u.set_visitor_controls(
             7,
@@ -350,12 +606,12 @@ mod tests {
             },
         );
         for _ in 0..600 {
-            u.step_visitors(1.0 / 60.0);
+            u.tick(root, &Controls::default(), DT);
         }
-        let v = &u.world(root).unwrap().visitors[&7];
-        // 2D host world: the visitor can't climb or exceed the host's speed limit.
+        let w = u.world(root).unwrap();
+        let v = &w.visitors[&7];
         assert_eq!(v.ship.pos.offset_from(&WorldPos::ORIGIN)[2], 0.0);
-        assert!(v.ship.vel.length() <= Laws::arcade_2d().speed_limit + 1e-9);
+        assert!(v.ship.vel.length() <= w.laws.speed_limit + 1e-9);
     }
 
     #[test]
@@ -378,7 +634,6 @@ mod tests {
         assert_eq!(u.visitor_world(1), Some(a));
         assert!(u.remove_visitor(1));
         assert!(!u.remove_visitor(1));
-        // The child's whole budget is free again, so it can still be deleted cleanly.
         assert_eq!(u.remove(a).unwrap(), 1);
     }
 }

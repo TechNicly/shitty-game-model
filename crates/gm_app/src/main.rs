@@ -1,15 +1,12 @@
-//! shitty game model: starter sandbox.
+//! shitty game model: the app.
 //!
-//! A tiny playable slice of the plan: a ship flying through precise world space, a laws panel
-//! with dials for each world, and a universe tree where every world is paid for out of its
-//! parent's budget. Only the selected world simulates; the rest stay frozen, which is the
-//! simplest form of the plan's world states.
+//! Describe a world in plain words, or click an example, and the engine builds it: laws from
+//! traits, solid content from a seeded generator (block world, hills, asteroids, city), loose
+//! rocks that obey the laws, and a ship to fly. Every world is paid for out of its parent's
+//! budget, 2D and 3D come from the same world, and multiplayer is hosts-only.
 //!
-//! The world's dimensions law drives everything: a 3D world gets a chase camera and full 3D
-//! flight, a 2D world gets a top-down view with the ship held on the plane.
-//!
-//! Multiplayer is dispersed: you can host your own universe for visitors and visit someone
-//! else's at the same time. There are no servers, only hosts.
+//! Launch options: `--example <name>`, `--seed <n>`, `--prompt "<description>"`, plus the
+//! multiplayer options `--host`, `--host-local`, `--visit <address>`, `--name`, `--port`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,12 +15,15 @@ mod universe;
 mod view2d;
 mod view3d;
 
-use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, Sense, Vec2};
 use gm_core::TickClock;
-use gm_laws::{Dimensions, GravityMode, Laws, PhysicsModel};
-use gm_physics::{Body, Controls, Handling};
+use gm_laws::traits::{self, Group, TRAITS};
+use gm_laws::{Dimensions, GravityMode, PhysicsModel};
+use gm_model::{KeywordModel, WorldModel, WorldSpec, EXAMPLES};
+use gm_physics::{Body, Controls};
+use gm_worldgen::{Content, Kind};
 use multiplayer::Multiplayer;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use universe::{Universe, WorldId};
 
 /// Another player's ship, ready to draw.
@@ -32,17 +32,32 @@ pub struct ShipView {
     pub name: String,
 }
 
+/// Everything a view needs to draw one frame.
+pub struct Scene<'a> {
+    pub ship: &'a Body,
+    pub others: &'a [ShipView],
+    pub props: &'a [Body],
+    pub content: &'a Content,
+    pub ground: bool,
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_title("shitty game model");
+    // For automated captures: open without taking focus, off to the side.
+    if args.iter().any(|a| a == "--test-window") {
+        viewport = viewport.with_active(false).with_position([-2600.0, 60.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_title("shitty game model"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "shitty game model",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(move |_cc| Ok(Box::new(App::new(&args)))),
     )
 }
 
@@ -54,6 +69,9 @@ struct App {
     zoom: f32,
     status: String,
     net: Multiplayer,
+    model: Box<dyn WorldModel>,
+    prompt: String,
+    toast: Option<(String, Instant)>,
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -85,11 +103,18 @@ fn read_controls(i: &egui::InputState, dims: Dimensions) -> Controls {
     }
 }
 
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 impl App {
-    fn new() -> Self {
+    fn new(args: &[String]) -> Self {
         let universe = Universe::new();
         let selected = universe.root();
-        Self {
+        let mut app = Self {
             universe,
             selected,
             clock: TickClock::new(60),
@@ -98,11 +123,78 @@ impl App {
             status: String::new(),
             net: {
                 let mut net = Multiplayer::new();
-                let args: Vec<String> = std::env::args().skip(1).collect();
-                net.apply_args(&args, Instant::now());
+                net.apply_args(args, Instant::now());
                 net
             },
+            model: Box::new(KeywordModel),
+            prompt: EXAMPLES[0].prompt.to_string(),
+            toast: Some((
+                "welcome! this is a block world. describe your own world in the panel on the right"
+                    .into(),
+                Instant::now(),
+            )),
+        };
+        // Repeatable starting points from the command line.
+        if let Some(name) = arg_value(args, "--example") {
+            let wanted = name.replace('-', " ").to_lowercase();
+            if let Some(i) = EXAMPLES.iter().position(|e| e.name == wanted) {
+                app.load_example(i);
+            }
         }
+        if let Some(text) = arg_value(args, "--prompt") {
+            app.prompt = text;
+            app.make_it();
+        }
+        if let Some(seed) = arg_value(args, "--seed").and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(w) = app.universe.world(app.selected) {
+                let mut spec = w.spec.clone();
+                spec.recipe.seed = seed;
+                app.set_spec(spec, format!("seed {seed}"));
+            }
+        }
+        app
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// Applies a world description to the selected world and says what happened.
+    fn set_spec(&mut self, spec: WorldSpec, what: String) {
+        let applied = self.universe.apply_spec(self.selected, spec);
+        let mut msg = what;
+        if applied.regenerated {
+            if let Some(w) = self.universe.world(self.selected) {
+                msg.push_str(&format!(" · built {}", w.content.describe()));
+            }
+        }
+        if applied.capped {
+            msg.push_str(" · some values were capped by the parent world");
+        }
+        self.say(msg);
+    }
+
+    fn load_example(&mut self, i: usize) {
+        let ex = &EXAMPLES[i];
+        self.prompt = ex.prompt.to_string();
+        let mut spec = gm_model::apply(&WorldSpec::default(), &self.model.interpret(ex.prompt));
+        spec.recipe.seed = ex.seed;
+        self.set_spec(spec, format!("example: {}", ex.name));
+    }
+
+    /// Applies the describe box to the selected world.
+    fn make_it(&mut self) {
+        let Some(w) = self.universe.world(self.selected) else {
+            return;
+        };
+        let design = self.model.interpret(&self.prompt);
+        if design.is_empty() {
+            self.say("nothing in that description matched anything yet; try an example");
+            return;
+        }
+        let spec = gm_model::apply(&w.spec, &design);
+        let summary = spec.summary();
+        self.set_spec(spec, summary);
     }
 
     fn simulate(&mut self, ctx: &egui::Context) {
@@ -130,30 +222,13 @@ impl App {
         } else {
             ctx.input(|i| read_controls(i, dims))
         };
-        let own_controls = if visiting {
+        let own = if visiting {
             Controls::default()
         } else {
             controls
         };
-
-        if let Some(world) = self.universe.world_mut(self.selected) {
-            for _ in 0..steps {
-                let input = gm_physics::pilot(
-                    &mut world.ship,
-                    &world.laws,
-                    &own_controls,
-                    &Handling::default(),
-                    dt,
-                );
-                let v = gm_physics::step(&mut world.ship, &world.laws, &world.limits, input, dt);
-                for violation in v {
-                    *world.violations.entry(violation).or_insert(0) += 1;
-                }
-            }
-        }
-        // Visitors fly in our worlds under our laws, whatever world we're looking at.
         for _ in 0..steps {
-            self.universe.step_visitors(dt);
+            self.universe.tick(self.selected, &own, dt);
         }
         let tick = self.clock.tick().0;
         self.net
@@ -163,7 +238,7 @@ impl App {
 
     fn universe_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("universe");
-        ui.label("every world is carved out of its parent's budget");
+        ui.small("worlds inside worlds. each one is paid for by its parent.");
         ui.separator();
         let mut action: Option<(WorldId, bool)> = None; // (world, true = add child, false = delete)
         egui::ScrollArea::vertical()
@@ -174,23 +249,26 @@ impl App {
                     let Some(world) = self.universe.world(id) else {
                         continue;
                     };
-                    let dims = match world.laws.dimensions {
-                        Dimensions::Two => "2d",
-                        Dimensions::Three => "3d",
+                    let kind = world.spec.recipe.kind;
+                    let tag = if kind == Kind::Empty {
+                        String::new()
+                    } else {
+                        format!(" · {}", kind.label())
                     };
                     ui.horizontal(|ui| {
                         ui.add_space(depth as f32 * 14.0);
-                        let label = format!(
-                            "{} {} ({dims})",
-                            if depth == 0 { "◉" } else { "└" },
-                            world.name
-                        );
-                        if ui.selectable_label(id == self.selected, label).clicked() {
+                        let label =
+                            format!("{} {}{tag}", if depth == 0 { "" } else { "· " }, world.name);
+                        if ui
+                            .selectable_label(id == self.selected, label)
+                            .on_hover_text(world.spec.summary())
+                            .clicked()
+                        {
                             self.selected = id;
                         }
                         if ui
                             .small_button("+")
-                            .on_hover_text("add a child world")
+                            .on_hover_text("make a world inside this one")
                             .clicked()
                         {
                             action = Some((id, true));
@@ -204,34 +282,26 @@ impl App {
                             action = Some((id, false));
                         }
                     });
-                    if let Some(frac) = self.universe.slots_used_fraction(id) {
-                        ui.horizontal(|ui| {
-                            ui.add_space(depth as f32 * 14.0 + 16.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_width(140.0)
-                                    .text(format!("child slots used {:.0}%", frac * 100.0)),
-                            );
-                        });
-                    }
                 }
             });
         match action {
             Some((id, true)) => match self.universe.add_child(id) {
                 Ok(child) => {
-                    self.status = "created a child world".into();
                     self.selected = child;
+                    self.say("made a world inside it: same traits, new seed");
                 }
-                Err(e) => self.status = format!("refused: {e}"),
+                Err(e) => self.say(format!("can't: {e}")),
             },
             Some((id, false)) => match self.universe.remove(id) {
                 Ok(n) => {
-                    self.status = format!("deleted {n} world(s), budget returned to parent");
+                    self.say(format!(
+                        "deleted {n} world(s); the budget went back to the parent"
+                    ));
                     if !self.universe.exists(self.selected) {
                         self.selected = self.universe.root();
                     }
                 }
-                Err(e) => self.status = format!("refused: {e}"),
+                Err(e) => self.say(format!("can't: {e}")),
             },
             None => {}
         }
@@ -246,197 +316,370 @@ impl App {
             });
     }
 
-    fn laws_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("laws");
+    fn world_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("world");
         if self.net.is_visiting() {
             ui.colored_label(
                 Color32::from_rgb(90, 170, 200),
-                "you're visiting another universe: its laws belong to its host. \
-                 these dials change your own world.",
+                "you're visiting someone else's universe. this panel edits your own.",
             );
         }
-        let Some(world) = self.universe.world_mut(self.selected) else {
+        let Some(world) = self.universe.world(self.selected) else {
             return;
         };
-        ui.label("presets");
+        let current = world.spec.clone();
+        let custom = world.custom;
+        ui.label(RichText::new(current.summary()).strong());
+        ui.add_space(6.0);
+
+        // The describe box, with a live preview of what it will do.
+        let mut make = false;
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.prompt)
+                .hint_text("describe a world, e.g. \"blocky hills with low gravity\"")
+                .desired_width(f32::INFINITY),
+        );
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            make = true;
+        }
+        let design = self.model.interpret(&self.prompt);
+        let preview = gm_model::apply(&current, &design);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(preview != current, egui::Button::new("make it"))
+                .on_hover_text("or press enter")
+                .clicked()
+            {
+                make = true;
+            }
+            if preview != current {
+                ui.small(format!("will become: {}", preview.summary()));
+            } else if !self.prompt.trim().is_empty() {
+                ui.small("that's already this world");
+            }
+        });
+        if !design.notes.is_empty() {
+            ui.small(format!("read as: {}", design.notes.join(", ")));
+        }
+        if !design.unknown.is_empty() {
+            ui.small(
+                RichText::new(format!("didn't understand: {}", design.unknown.join(", ")))
+                    .color(Color32::from_rgb(200, 150, 90)),
+            );
+        }
+        ui.small(RichText::new(format!("read by: {}", self.model.name())).weak());
+
+        // Examples: each is just a prompt plus a seed.
+        ui.separator();
+        ui.label("examples");
+        ui.small("click one, then change the words and press enter");
+        let mut load = None;
         ui.horizontal_wrapped(|ui| {
-            for (name, preset) in Laws::presets() {
-                if ui.button(name).clicked() {
-                    world.laws = preset;
-                    world.laws.clamp_to(&world.ranges);
+            for (i, ex) in EXAMPLES.iter().enumerate() {
+                if ui.button(ex.name).on_hover_text(ex.prompt).clicked() {
+                    load = Some(i);
                 }
             }
         });
+
+        // What this world is made of: content and traits, each removable.
         ui.separator();
-        let r = world.ranges;
-        let l = &mut world.laws;
-        ui.label("dimensions");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut l.dimensions, Dimensions::Two, "2d")
-                .on_hover_text("top-down view, ships held on the plane");
-            ui.radio_value(&mut l.dimensions, Dimensions::Three, "3d")
-                .on_hover_text("chase camera, full 3D flight");
+        ui.label("this world");
+        let mut next: Option<(WorldSpec, String)> = None;
+        ui.horizontal_wrapped(|ui| {
+            let kind = current.recipe.kind;
+            if kind != Kind::Empty {
+                if ui
+                    .button(format!("{} ×", kind.label()))
+                    .on_hover_text(format!("{}\nclick to remove", kind.hint()))
+                    .clicked()
+                {
+                    let mut s = current.clone();
+                    s.recipe.kind = Kind::Empty;
+                    next = Some((s, format!("removed {}", kind.label())));
+                }
+                if ui
+                    .button("new seed")
+                    .on_hover_text("same kind of world, different layout")
+                    .clicked()
+                {
+                    let mut s = current.clone();
+                    s.recipe.seed = gm_model::next_seed(s.recipe.seed);
+                    next = Some((s, "new seed".into()));
+                }
+            }
+            ui.menu_button("+ content", |ui| {
+                for k in Kind::ALL.into_iter().filter(|k| *k != Kind::Empty) {
+                    if ui
+                        .add_enabled(k != kind, egui::Button::new(k.label()))
+                        .on_hover_text(k.hint())
+                        .clicked()
+                    {
+                        let mut s = current.clone();
+                        s.recipe.kind = k;
+                        next = Some((s, format!("{}: {}", k.label(), k.hint())));
+                        ui.close_menu();
+                    }
+                }
+            });
         });
-        ui.label("physics model");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut l.model, PhysicsModel::Realistic, "realistic");
-            ui.radio_value(&mut l.model, PhysicsModel::Arcade, "arcade");
-            ui.radio_value(&mut l.model, PhysicsModel::None, "none");
+        ui.horizontal_wrapped(|ui| {
+            for key in &current.traits {
+                let hint = traits::find(key).map(|t| t.hint).unwrap_or("");
+                if ui
+                    .button(format!("{key} ×"))
+                    .on_hover_text(format!("{hint}\nclick to remove"))
+                    .clicked()
+                {
+                    let mut s = current.clone();
+                    s.traits.retain(|k| k != key);
+                    next = Some((s, format!("removed {key}")));
+                }
+            }
+            if custom
+                && ui
+                    .button("hand tweaks ×")
+                    .on_hover_text("you changed the sliders below; click to go back to the traits")
+                    .clicked()
+            {
+                next = Some((current.clone(), "back to the traits".into()));
+            }
+            ui.menu_button("+ trait", |ui| {
+                for g in Group::ALL {
+                    ui.label(RichText::new(g.label()).weak());
+                    for t in TRAITS.iter().filter(|t| t.group == g) {
+                        let active = current.traits.contains(&t.key);
+                        if ui
+                            .add_enabled(!active, egui::Button::new(t.key))
+                            .on_hover_text(t.hint)
+                            .clicked()
+                        {
+                            let mut s = current.clone();
+                            traits::add(&mut s.traits, t.key);
+                            next = Some((s, format!("{}: {}", t.key, t.hint)));
+                            ui.close_menu();
+                        }
+                    }
+                }
+            });
         });
-        ui.label("gravity");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut l.gravity_mode, GravityMode::Off, "off");
-            ui.radio_value(&mut l.gravity_mode, GravityMode::Uniform, "uniform");
-        });
-        ui.add(egui::Slider::new(&mut l.gravity, r.gravity.min..=r.gravity.max).text("m/s^2"));
-        ui.add(
-            egui::Slider::new(&mut l.speed_limit, r.speed_limit.min..=r.speed_limit.max)
-                .logarithmic(true)
-                .text("speed limit m/s"),
-        );
-        ui.add(
-            egui::Slider::new(&mut l.time_scale, r.time_scale.min..=r.time_scale.max)
-                .logarithmic(true)
-                .text("time scale"),
-        );
-        ui.add(
-            egui::Slider::new(&mut l.linear_drag, r.linear_drag.min..=r.linear_drag.max)
-                .text("drag"),
-        );
-        ui.checkbox(&mut l.conserve_momentum, "conserve momentum");
-        l.clamp_to(&r);
-        ui.small(format!(
-            "this world's speed limit can't go above its parent's: max {:.0} m/s",
-            r.speed_limit.max
-        ));
+
+        // Fine-tuning and the safety net, tucked away.
+        ui.separator();
+        let mut tweaked = false;
+        if let Some(world) = self.universe.world_mut(self.selected) {
+            let r = world.ranges;
+            egui::CollapsingHeader::new("fine-tune")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let l = &mut world.laws;
+                    let before = *l;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut l.dimensions, Dimensions::Two, "2d");
+                        ui.radio_value(&mut l.dimensions, Dimensions::Three, "3d");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut l.model, PhysicsModel::Realistic, "drifty");
+                        ui.radio_value(&mut l.model, PhysicsModel::Arcade, "arcade");
+                        ui.radio_value(&mut l.model, PhysicsModel::None, "direct");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut l.gravity_mode, GravityMode::Off, "no gravity");
+                        ui.radio_value(&mut l.gravity_mode, GravityMode::Uniform, "gravity");
+                        ui.checkbox(&mut l.ground, "ground");
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut l.gravity, r.gravity.min..=r.gravity.max)
+                            .text("gravity m/s²"),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut l.speed_limit,
+                            r.speed_limit.min..=r.speed_limit.max,
+                        )
+                        .logarithmic(true)
+                        .text("speed limit m/s"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut l.time_scale, r.time_scale.min..=r.time_scale.max)
+                            .logarithmic(true)
+                            .text("time scale"),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut l.linear_drag,
+                            r.linear_drag.min..=r.linear_drag.max,
+                        )
+                        .text("drag"),
+                    );
+                    ui.add(
+                        egui::Slider::new(
+                            &mut l.restitution,
+                            r.restitution.min..=r.restitution.max,
+                        )
+                        .text("bounce"),
+                    );
+                    l.clamp_to(&r);
+                    tweaked = *l != before;
+                    ui.small(format!(
+                        "limits come from the parent world: top speed {:.0} m/s",
+                        r.speed_limit.max
+                    ));
+                });
+            if tweaked {
+                world.custom = true;
+            }
+            egui::CollapsingHeader::new("safety net")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small("hard laws the engine enforces every tick, whatever the dials say");
+                    if world.violations.is_empty() {
+                        ui.label("nothing needed correcting");
+                    }
+                    let mut list: Vec<_> = world.violations.iter().collect();
+                    list.sort_by_key(|(v, _)| format!("{v:?}"));
+                    for (v, n) in list {
+                        ui.label(format!("{v:?}: corrected {n} times"));
+                    }
+                });
+        }
 
         ui.separator();
-        ui.heading("hard laws");
-        ui.small("always enforced by the host, no dials");
-        if world.violations.is_empty() {
-            ui.label("no violations");
-        }
-        let mut list: Vec<_> = world.violations.iter().collect();
-        list.sort_by_key(|(v, _)| format!("{v:?}"));
-        for (v, n) in list {
-            ui.label(format!("{v:?}: corrected {n} times"));
-        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut self.zoom, 0.5..=40.0)
+                    .logarithmic(true)
+                    .text("zoom"),
+            );
+        });
+        let reset = ui
+            .button("reset ship and rocks")
+            .on_hover_text("put everything back where it started")
+            .clicked();
 
-        ui.separator();
-        ui.heading("view");
-        ui.add(
-            egui::Slider::new(&mut self.zoom, 0.5..=40.0)
-                .logarithmic(true)
-                .text("zoom"),
-        );
+        if let Some(i) = load {
+            self.load_example(i);
+        } else if make {
+            self.make_it();
+        } else if let Some((s, what)) = next {
+            self.set_spec(s, what);
+        }
+        if reset {
+            self.universe.reset_world(self.selected);
+            self.say("reset");
+        }
     }
 
     fn world_view(&mut self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(8, 10, 18));
 
-        // Visiting: draw the other host's world from its snapshot.
+        // Visiting: draw the other host's world from its snapshot and recipe.
         if let Some(remote) = self.net.remote_view() {
             let dims = if remote.snapshot.three_d {
                 Dimensions::Three
             } else {
                 Dimensions::Two
             };
+            let scene = Scene {
+                ship: &remote.me.body,
+                others: &remote.others,
+                props: &[],
+                content: &remote.content,
+                ground: remote.snapshot.ground,
+            };
             let title = format!("visiting {}: {}", remote.host, remote.snapshot.world_name);
             let line = format!(
-                "speed: {:.2} m/s (their limit {:.0})\nplayers here: {}",
+                "{} · speed {:.1} m/s · players here: {}",
+                remote.content.describe(),
                 remote.me.body.vel.length(),
-                remote.snapshot.speed_limit,
                 remote.others.len() + 1
             );
-            self.draw_scene(
-                &painter,
-                rect,
-                dims,
-                &remote.me.body,
-                &remote.others,
-                &title,
-                &line,
+            self.draw_scene(&painter, rect, dims, &scene, &title, &line);
+        } else if let Some(world) = self.universe.world(self.selected) {
+            let others: Vec<ShipView> = world
+                .visitors
+                .values()
+                .map(|v| ShipView {
+                    body: v.ship,
+                    name: v.name.clone(),
+                })
+                .collect();
+            let scene = Scene {
+                ship: &world.ship,
+                others: &others,
+                props: &world.props,
+                content: &world.content,
+                ground: world.laws.ground,
+            };
+            let title = format!("{}: {}", world.name, world.content.describe());
+            let mut line = format!(
+                "speed {:.1} m/s (limit {:.0})",
+                world.ship.vel.length(),
+                world.laws.speed_limit
             );
-            return;
+            if self.net.is_hosting() {
+                line.push_str(&format!(" · hosting: {} visitor(s) here", others.len()));
+            }
+            self.draw_scene(&painter, rect, world.laws.dimensions, &scene, &title, &line);
         }
 
-        let Some(world) = self.universe.world(self.selected) else {
-            return;
-        };
-        let others: Vec<ShipView> = world
-            .visitors
-            .values()
-            .map(|v| ShipView {
-                body: v.ship,
-                name: v.name.clone(),
-            })
-            .collect();
-        let title = format!("world: {}", world.name);
-        let mut line = format!(
-            "speed: {:.2} m/s (limit {:.0})",
-            world.ship.vel.length(),
-            world.laws.speed_limit
-        );
-        if self.net.is_hosting() {
-            line.push_str(&format!("\nhosting: {} visitor(s) here", others.len()));
+        // A short message about whatever just changed.
+        if let Some((text, at)) = &self.toast {
+            let age = at.elapsed();
+            if age < Duration::from_secs(5) {
+                let alpha = if age > Duration::from_secs(4) {
+                    1.0 - (age.as_secs_f32() - 4.0)
+                } else {
+                    1.0
+                };
+                let pos = rect.center_bottom() - Vec2::new(0.0, 60.0);
+                let galley = painter.layout(
+                    text.clone(),
+                    FontId::proportional(15.0),
+                    Color32::from_white_alpha((alpha * 255.0) as u8),
+                    rect.width() * 0.7,
+                );
+                let size = galley.size() + Vec2::new(24.0, 14.0);
+                let bg = egui::Rect::from_center_size(pos, size);
+                painter.rect_filled(bg, 8.0, Color32::from_black_alpha((alpha * 180.0) as u8));
+                painter.galley(bg.min + Vec2::new(12.0, 7.0), galley, Color32::WHITE);
+            } else {
+                self.toast = None;
+            }
         }
-        let (dims, ship) = (world.laws.dimensions, world.ship);
-        self.draw_scene(&painter, rect, dims, &ship, &others, &title, &line);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &self,
         painter: &egui::Painter,
         rect: egui::Rect,
         dims: Dimensions,
-        ship: &Body,
-        others: &[ShipView],
+        scene: &Scene,
         title: &str,
         line: &str,
     ) {
-        let painter = painter.clone();
-        let off = ship.pos.offset_from(&gm_math::WorldPos::ORIGIN);
-        let (mode, controls, place) = match dims {
+        let (mode, controls) = match dims {
             Dimensions::Two => {
-                view2d::draw(&painter, rect, ship, others, self.zoom);
-                (
-                    "2d top-down",
-                    "W/S thrust  A/D turn  space brake",
-                    format!(
-                        "distance from origin: {:.1} km",
-                        off[0].hypot(off[1]) / 1000.0
-                    ),
-                )
+                view2d::draw(painter, rect, scene, self.zoom);
+                ("2d", "W/S thrust  A/D turn  space brake")
             }
             Dimensions::Three => {
                 let distance = (240.0 / self.zoom as f64).clamp(8.0, 400.0);
-                view3d::draw(&painter, rect, ship, others, distance);
-                let dist = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+                view3d::draw(painter, rect, scene, distance);
                 (
-                    "3d chase camera",
-                    "W/S thrust  A/D yaw  up/down pitch  Q/E roll  space brake",
-                    format!(
-                        "distance from origin: {:.1} km\nheight above plane: {:.1} m",
-                        dist / 1000.0,
-                        off[2]
-                    ),
+                    "3d",
+                    "W/S thrust  A/D turn  up/down pitch  Q/E roll  space brake",
                 )
             }
         };
-        let text = format!(
-            "{title} ({mode})\n{line}\n{place}\ncell: {:?}\ntick: {}\n\n{controls}",
-            ship.pos.cell,
-            self.clock.tick().0,
-        );
+        let text = format!("{title} ({mode})\n{line}\n\n{controls}");
         painter.text(
             rect.left_top() + Vec2::new(12.0, 10.0),
             Align2::LEFT_TOP,
             text,
             FontId::monospace(13.0),
-            Color32::from_rgb(200, 205, 220),
+            Color32::from_rgb(210, 215, 230),
         );
     }
 }
@@ -445,11 +688,15 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.simulate(ctx);
         egui::SidePanel::left("universe")
-            .default_width(260.0)
+            .default_width(250.0)
             .show(ctx, |ui| self.universe_panel(ui));
-        egui::SidePanel::right("laws")
-            .default_width(280.0)
-            .show(ctx, |ui| self.laws_panel(ui));
+        egui::SidePanel::right("world")
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("world-panel")
+                    .show(ui, |ui| self.world_panel(ui));
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.world_view(ui));

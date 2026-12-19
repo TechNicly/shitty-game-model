@@ -200,7 +200,113 @@ pub fn step(
         body.vel.z = 0.0;
         body.orientation = flatten_to_plane(body.orientation);
     }
+    if laws.ground {
+        land_on_ground(body, laws);
+    }
     violations
+}
+
+/// Where a body touched solid world geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    /// Corrected centre position (metres from the origin, 3D axes: z up).
+    pub position: DVec3,
+    /// Surface normal pointing away from the solid.
+    pub normal: DVec3,
+}
+
+/// Solid world geometry a body can bump into. Coordinates are metres from the origin in 3D
+/// axes (x, y horizontal, z up); 2D worlds are a side-on slice at y = 0.
+pub trait Collider {
+    /// If a sphere at `p` with `radius` overlaps solid geometry, returns where to move it.
+    fn resolve(&self, p: DVec3, radius: f64) -> Option<Contact>;
+}
+
+/// A world with no solid geometry.
+pub struct NoCollider;
+
+impl Collider for NoCollider {
+    fn resolve(&self, _p: DVec3, _radius: f64) -> Option<Contact> {
+        None
+    }
+}
+
+/// Pushes a body of `radius` out of solid geometry and bounces it by the world's
+/// restitution. Call after [`step`]. Does nothing if the world's collisions are off.
+pub fn collide(body: &mut Body, laws: &Laws, world: &dyn Collider, radius: f64) {
+    if !laws.collisions {
+        return;
+    }
+    let o = body.pos.offset_from(&WorldPos::ORIGIN);
+    // 2D worlds are the side-on slice of the 3D world: (x, height) maps to (x, 0, z).
+    let two_d = laws.dimensions == Dimensions::Two;
+    let p = if two_d {
+        DVec3::new(o[0], 0.0, o[1])
+    } else {
+        DVec3::new(o[0], o[1], o[2])
+    };
+    let Some(c) = world.resolve(p, radius) else {
+        return;
+    };
+    let (moved, normal) = if two_d {
+        (
+            DVec3::new(c.position.x - p.x, c.position.z - p.z, 0.0),
+            DVec3::new(c.normal.x, c.normal.z, 0.0).normalize_or_zero(),
+        )
+    } else {
+        (c.position - p, c.normal.normalize_or_zero())
+    };
+    if !moved.is_finite()
+        || body
+            .pos
+            .translate_metres([moved.x, moved.y, moved.z])
+            .is_err()
+    {
+        return;
+    }
+    let vn = body.vel.dot(normal);
+    if vn < 0.0 {
+        let e = laws.restitution.clamp(0.0, 1.0);
+        let mut bounce = -vn * e;
+        if bounce < 0.3 {
+            bounce = 0.0;
+        }
+        body.vel += normal * (-vn + bounce);
+        // A little surface friction.
+        let tangent = body.vel - normal * body.vel.dot(normal);
+        body.vel -= tangent * 0.02;
+    }
+}
+
+/// The axis ground sits on: height is y in 2D (side-on) and z in 3D.
+pub fn up_axis(laws: &Laws) -> usize {
+    match laws.dimensions {
+        Dimensions::Two => 1,
+        Dimensions::Three => 2,
+    }
+}
+
+/// Keeps a body at or above height 0 and bounces it by the world's restitution.
+fn land_on_ground(body: &mut Body, laws: &Laws) {
+    let axis = up_axis(laws);
+    let below = body.pos.cell[axis] < 0 || (body.pos.cell[axis] == 0 && body.pos.local[axis] < 0);
+    if !below {
+        return;
+    }
+    body.pos.cell[axis] = 0;
+    body.pos.local[axis] = 0;
+    body.carry[axis] = 0.0;
+    if body.vel[axis] < 0.0 {
+        let bounce = -body.vel[axis] * laws.restitution.clamp(0.0, 1.0);
+        // Tiny bounces just stop, so resting things don't jitter.
+        body.vel[axis] = if bounce < 0.3 { 0.0 } else { bounce };
+        // Ground friction on the other axes.
+        for a in 0..3 {
+            if a != axis {
+                body.vel[a] *= 0.98;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,16 +475,97 @@ mod tests {
     }
 
     #[test]
+    fn things_land_on_the_ground_and_bounce() {
+        for dims in [Dimensions::Two, Dimensions::Three] {
+            let mut laws = gm_laws::traits::compose(&["gravity", "bouncy"]);
+            laws.dimensions = dims;
+            let axis = up_axis(&laws);
+            let mut start = [0.0; 3];
+            start[axis] = 50.0;
+            let mut b = Body::at(WorldPos::from_metres(start).unwrap());
+            let mut bounced = false;
+            let mut lowest = f64::MAX;
+            for _ in 0..600 {
+                let before = b.vel[axis];
+                step(&mut b, &laws, &HardLimits::default(), DVec3::ZERO, DT);
+                if before < 0.0 && b.vel[axis] > 0.0 {
+                    bounced = true;
+                }
+                lowest = lowest.min(b.pos.offset_from(&WorldPos::ORIGIN)[axis]);
+            }
+            assert!(bounced, "{dims:?} never bounced");
+            assert!(
+                lowest >= 0.0,
+                "{dims:?} fell through the ground to {lowest}"
+            );
+        }
+    }
+
+    /// A solid box from (-10,-10,0) to (10,10,20) for collision tests.
+    struct Crate;
+    impl Collider for Crate {
+        fn resolve(&self, p: DVec3, r: f64) -> Option<Contact> {
+            let min = DVec3::new(-10.0, -10.0, 0.0);
+            let max = DVec3::new(10.0, 10.0, 20.0);
+            let c = p.clamp(min, max);
+            let d = p - c;
+            (d.length() < r && d.length() > 0.0).then(|| Contact {
+                position: c + d.normalize() * r,
+                normal: d.normalize(),
+            })
+        }
+    }
+
+    #[test]
+    fn bodies_land_on_solid_geometry() {
+        let laws = gm_laws::traits::compose(&["3d", "gravity", "sticky"]);
+        let mut b = Body::at(WorldPos::from_metres([0.0, 0.0, 60.0]).unwrap());
+        for _ in 0..600 {
+            step(&mut b, &laws, &HardLimits::default(), DVec3::ZERO, DT);
+            collide(&mut b, &laws, &Crate, 2.0);
+        }
+        let z = b.pos.offset_from(&WorldPos::ORIGIN)[2];
+        assert!(
+            (z - 22.0).abs() < 0.5,
+            "resting at {z}, expected on top of the crate"
+        );
+        assert!(b.vel.z.abs() < 0.5);
+    }
+
+    #[test]
+    fn two_d_collision_uses_the_side_slice() {
+        let laws = gm_laws::traits::compose(&["2d", "gravity", "sticky"]);
+        let mut b = Body::at(WorldPos::from_metres([0.0, 60.0, 0.0]).unwrap());
+        for _ in 0..600 {
+            step(&mut b, &laws, &HardLimits::default(), DVec3::ZERO, DT);
+            collide(&mut b, &laws, &Crate, 2.0);
+        }
+        let y = b.pos.offset_from(&WorldPos::ORIGIN)[1];
+        assert!((y - 22.0).abs() < 0.5, "2D body resting at {y}");
+    }
+
+    #[test]
+    fn sticky_ground_stops_things() {
+        let laws = gm_laws::traits::compose(&["3d", "heavy", "sticky"]);
+        let mut b = Body::at(WorldPos::from_metres([0.0, 0.0, 20.0]).unwrap());
+        for _ in 0..600 {
+            step(&mut b, &laws, &HardLimits::default(), DVec3::ZERO, DT);
+        }
+        assert_eq!(b.vel.z, 0.0);
+        assert_eq!(b.pos.offset_from(&WorldPos::ORIGIN)[2], 0.0);
+    }
+
+    #[test]
     fn gravity_pulls_down_in_each_mode() {
         let mut platformer = Laws::platformer();
-        let mut b = Body::at(WorldPos::ORIGIN);
+        let mut b = Body::at(WorldPos::from_metres([0.0, 100.0, 0.0]).unwrap());
         for _ in 0..30 {
             step(&mut b, &platformer, &HardLimits::default(), DVec3::ZERO, DT);
         }
         assert!(b.vel.y < 0.0);
 
         platformer.dimensions = Dimensions::Three;
-        let mut b = Body::at(WorldPos::ORIGIN);
+        let mut b = Body::at(WorldPos::from_metres([0.0, 0.0, 100.0]).unwrap());
         for _ in 0..30 {
             step(&mut b, &platformer, &HardLimits::default(), DVec3::ZERO, DT);
         }

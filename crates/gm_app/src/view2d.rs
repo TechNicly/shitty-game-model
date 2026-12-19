@@ -1,20 +1,31 @@
-//! Top-down view for 2D worlds: the x/y plane seen from above, x right and y up.
+//! 2D view: the side-on slice of the world (x right, height up), centred on the ship.
+//! A 2D world is the same 3D world constrained to the y = 0 plane, so this draws that slice.
 
-use crate::ShipView;
+use crate::universe::{PROP_RADIUS, SHIP_RADIUS};
+use crate::Scene;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use gm_math::WorldPos;
 use gm_physics::Body;
+use gm_worldgen::Shape2D;
 
 /// Grid spacing in metres. Divides the cell size exactly, so the grid never seams.
 pub const GRID_METRES: f64 = 64.0;
 
-/// Draws a 2D world centred on `ship`, with other players' ships. `zoom` is pixels per metre.
-pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], zoom: f32) {
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Draws a 2D world centred on the scene's ship. `zoom` is pixels per metre.
+pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, zoom: f32) {
+    let ship = scene.ship;
     let center = rect.center();
     let px = zoom;
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 15, 26));
+    let me = ship.pos.offset_from(&WorldPos::ORIGIN);
+    let to_screen =
+        |x: f64, h: f64| center + Vec2::new(((x - me[0]) as f32) * px, -((h - me[1]) as f32) * px);
 
-    // Grid that scrolls with the ship, computed from the in-cell offset so it stays precise
-    // however far the ship flies.
+    // Grid that scrolls with the ship, computed from the in-cell offset so it stays precise.
     let local = ship.pos.local_metres();
     let ox = local[0].rem_euclid(GRID_METRES) as f32 * px;
     let oy = local[1].rem_euclid(GRID_METRES) as f32 * px;
@@ -45,9 +56,64 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], zoo
         }
     }
 
-    // Origin marker, drawn relative to the camera (the ship).
-    let o = WorldPos::ORIGIN.camera_relative_f32(&ship.pos);
-    let origin = center + Vec2::new(o[0] * px, -o[1] * px);
+    // Flat ground at height 0.
+    if scene.ground {
+        let gy = to_screen(me[0], 0.0).y;
+        if gy < rect.bottom() {
+            let top = gy.max(rect.top());
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), top), rect.max),
+                0.0,
+                Color32::from_rgb(30, 52, 36),
+            );
+            painter.line_segment(
+                [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
+                Stroke::new(2.0_f32, Color32::from_rgb(90, 170, 100)),
+            );
+        }
+    }
+
+    // The world's solid content, sliced at y = 0.
+    for shape in &scene.content.slice {
+        match *shape {
+            Shape2D::Quad(pts, color) => {
+                let screen: Vec<Pos2> = pts.iter().map(|p| to_screen(p[0], p[1])).collect();
+                let bounds = Rect::from_points(&screen);
+                if bounds.intersects(rect) {
+                    painter.add(egui::Shape::convex_polygon(
+                        screen,
+                        rgb(color),
+                        Stroke::new(0.5_f32, Color32::from_black_alpha(80)),
+                    ));
+                }
+            }
+            Shape2D::Circle(c, r, color) => {
+                let at = to_screen(c[0], c[1]);
+                let radius = (r as f32 * px).max(1.0);
+                if rect.expand(radius).contains(at) {
+                    painter.circle_filled(at, radius, rgb(color));
+                }
+            }
+        }
+    }
+
+    // Loose rocks.
+    let rock_r = (PROP_RADIUS as f32 * px).max(2.0);
+    for p in scene.props {
+        let o = p.pos.offset_from(&WorldPos::ORIGIN);
+        let at = to_screen(o[0], o[1]);
+        if rect.expand(rock_r).contains(at) {
+            painter.circle_filled(at, rock_r, Color32::from_rgb(150, 132, 110));
+            painter.circle_stroke(
+                at,
+                rock_r,
+                Stroke::new(1.0_f32, Color32::from_rgb(90, 78, 64)),
+            );
+        }
+    }
+
+    // Origin marker.
+    let origin = to_screen(0.0, 0.0);
     if rect.expand(20.0).contains(origin) {
         let green = Color32::from_rgb(90, 200, 140);
         painter.circle_stroke(origin, 8.0, Stroke::new(1.5_f32, green));
@@ -60,16 +126,22 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], zoo
         );
     }
 
-    // Other players' ships, placed relative to ours.
-    for other in others {
-        let o = other.body.pos.offset_from(&ship.pos);
-        let at = center + Vec2::new(o[0] as f32 * px, -(o[1] as f32) * px);
+    let size = (SHIP_RADIUS as f32 * px * 1.3).clamp(8.0, 70.0);
+    for other in scene.others {
+        let o = other.body.pos.offset_from(&WorldPos::ORIGIN);
+        let at = to_screen(o[0], o[1]);
         if !rect.expand(40.0).contains(at) {
             continue;
         }
-        draw_hull(painter, at, &other.body, Color32::from_rgb(90, 210, 230));
+        draw_hull(
+            painter,
+            at,
+            &other.body,
+            size,
+            Color32::from_rgb(90, 210, 230),
+        );
         painter.text(
-            at + Vec2::new(0.0, -20.0),
+            at + Vec2::new(0.0, -size - 4.0),
             Align2::CENTER_BOTTOM,
             &other.name,
             FontId::proportional(12.0),
@@ -77,8 +149,7 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], zoo
         );
     }
 
-    // Our ship, facing its forward direction on the plane.
-    draw_hull(painter, center, ship, Color32::from_rgb(230, 200, 90));
+    draw_hull(painter, center, ship, size, Color32::from_rgb(230, 200, 90));
     let v = ship.vel;
     let vel_end = center + Vec2::new(v.x as f32, -(v.y as f32)) * px * 0.5;
     painter.line_segment(
@@ -87,11 +158,10 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], zoo
     );
 }
 
-fn draw_hull(painter: &Painter, at: Pos2, body: &Body, color: Color32) {
+fn draw_hull(painter: &Painter, at: Pos2, body: &Body, size: f32, color: Color32) {
     let f = body.forward();
     let dir = Vec2::new(f.x as f32, -(f.y as f32)).normalized();
     let side = Vec2::new(-dir.y, dir.x);
-    let size = 14.0;
     let hull = vec![
         at + dir * size,
         at - dir * size * 0.7 + side * size * 0.6,

@@ -1319,8 +1319,10 @@ dependencies = [
  "gm_governor",
  "gm_laws",
  "gm_math",
+ "gm_model",
  "gm_net",
  "gm_physics",
+ "gm_worldgen",
 ]
 
 [[package]]
@@ -1343,6 +1345,14 @@ name = "gm_math"
 version = "0.1.0"
 
 [[package]]
+name = "gm_model"
+version = "0.1.0"
+dependencies = [
+ "gm_laws",
+ "gm_worldgen",
+]
+
+[[package]]
 name = "gm_net"
 version = "0.1.0"
 
@@ -1353,6 +1363,14 @@ dependencies = [
  "glam",
  "gm_laws",
  "gm_math",
+]
+
+[[package]]
+name = "gm_worldgen"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "gm_physics",
 ]
 
 [[package]]

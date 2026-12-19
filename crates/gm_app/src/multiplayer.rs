@@ -14,6 +14,8 @@ use gm_net::{
     DEFAULT_PORT, MAX_SHIPS,
 };
 use gm_physics::{Body, Controls};
+use gm_worldgen::{generate, Content, Kind, Recipe};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Most visitors one host accepts.
@@ -33,6 +35,8 @@ pub struct Multiplayer {
     lan_ip: Option<String>,
     last_snapshot_tick: u64,
     last_worlds_tick: u64,
+    /// The host world's content, rebuilt locally from the recipe in its snapshots.
+    remote_content: Option<Arc<Content>>,
 }
 
 fn body_to_state(id: u32, name: &str, b: &Body) -> ShipState {
@@ -93,6 +97,7 @@ fn controls_from_wire(i: &InputState) -> Controls {
 /// What the local player sees while visiting.
 pub struct RemoteView<'a> {
     pub snapshot: &'a Snapshot,
+    pub content: Arc<Content>,
     pub me: ShipView,
     pub others: Vec<ShipView>,
     pub host: String,
@@ -110,6 +115,7 @@ impl Multiplayer {
             lan_ip: gm_net::lan_ip().map(|ip| ip.to_string()),
             last_snapshot_tick: 0,
             last_worlds_tick: 0,
+            remote_content: None,
         }
     }
 
@@ -142,6 +148,7 @@ impl Multiplayer {
         }
         Some(RemoteView {
             snapshot,
+            content: self.remote_content.clone()?,
             me: me?,
             others,
             host: v.host_addr().to_string(),
@@ -312,6 +319,9 @@ impl Multiplayer {
                         world: world.net_id,
                         world_name: world.name.clone(),
                         three_d: world.laws.dimensions == gm_laws::Dimensions::Three,
+                        ground: world.laws.ground,
+                        generator: world.spec.recipe.kind.id(),
+                        seed: world.spec.recipe.seed,
                         speed_limit: world.laws.speed_limit as f32,
                         you: recipient,
                         ships,
@@ -342,6 +352,17 @@ impl Multiplayer {
             VisitStatus::Connected => {
                 if self.message.starts_with("connecting") {
                     self.message.clear();
+                }
+                // Rebuild the host's world locally whenever its recipe changes: eight bytes
+                // on the wire instead of the whole world.
+                if let Some(s) = v.snapshot() {
+                    let recipe = Recipe {
+                        kind: Kind::from_id(s.generator),
+                        seed: s.seed,
+                    };
+                    if self.remote_content.as_ref().map(|c| c.recipe) != Some(recipe) {
+                        self.remote_content = Some(Arc::new(generate(recipe)));
+                    }
                 }
             }
             VisitStatus::Connecting => {}
@@ -520,7 +541,7 @@ mod tests {
         let start = Instant::now();
         while start.elapsed().as_secs() < 3 {
             tick += 1;
-            universe.step_visitors(1.0 / 60.0);
+            universe.tick(root, &Controls::default(), 1.0 / 60.0);
             host_side.host_frame(&mut universe, root, tick, Instant::now());
             guest.visit_frame(&thrust, true, Instant::now());
             if guest.is_visiting() && universe.visitor_count() == 1 && tick > 120 {

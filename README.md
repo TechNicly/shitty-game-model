@@ -1,7 +1,7 @@
 # shitty game model
 
 A custom Rust engine where a local game model builds games and the engine protects the players.
-This is the starter: a small, working slice of the full plan (`docs/shitty-game-model-plan.pdf`) that you can build on prompt by prompt.
+Describe a world and it gets built: a working slice of the full plan (`docs/shitty-game-model-plan.pdf`) that you can build on prompt by prompt.
 
 ## Start (Windows, PowerShell)
 
@@ -21,15 +21,36 @@ cargo run -p gm_app
 
 `setup.ps1` installs the C++ build tools and Rust if they're missing, builds everything, runs the tests and turns on the lock hook. Add `-WithGemini` to also install Node.js and the Gemini CLI. Keep the repo at a short path such as `C:\dev\...`: Windows linkers fail on very long paths.
 
-## What you can do in the starter
+## What you can do
 
-- **Fly:** each world is 2D or 3D, set by its laws, and that decides everything: view, camera, controls and physics.
-  - **3D** (the default): chase camera, full 3D flight. W/S thrust, A/D yaw, up/down pitch, Q/E roll, space brake.
-  - **2D**: top-down view, ships held on the plane. W/S thrust, A/D turn, space brake.
-  - Positions are integer cells plus millimetre fixed point, so you can fly arbitrarily far without jitter.
-- **Laws panel (right):** presets (realistic space, arcade 2D, platformer, zero gravity) and dials for physics model, gravity, speed limit, time scale, drag and momentum. The hard laws (no NaN, speed limit, energy cap, world range) are always enforced, and the panel counts every correction.
-- **Universe (left):** `+` adds a child world carved out of its parent's budget, `x` deletes a world and everything inside it and returns the budget. Children inherit their parent's laws and can't exceed its speed limit. Keep nesting and the budget runs out gracefully.
+**Describe a world.** Type into the box on the right, for example `blocky hills with low gravity`, `bouncy 2d blocks with heavy gravity`, `asteroid field, no drag, slow-mo` or `city seed 42`, and press enter. While you type, it previews what the world will become, shows how it read your words (`no gravity = zero-g`, typos like `gravty = gravity`) and lists anything it didn't understand. Words adjust the current world; `another one` rolls a new seed.
 
+**Or click an example.** Each example is just a prompt plus a seed, so it's the same world every time, and the box shows the prompt so you can change it:
+
+| Example | Prompt | What you get |
+|---|---|---|
+| block world | `block world with gravity` | stacked blocks you land on and bump into |
+| rolling hills | `rolling hills on the moon, drifty` | smooth noise terrain, moon gravity |
+| asteroid field | `asteroid field in deep space` | big rocks to weave between, zero-g |
+| city | `city with earth gravity, arcade, fast` | towers around a plaza, asphalt streets |
+| pinball | `bouncy 2d blocks with heavy gravity` | 2D slice, everything bounces |
+| platformer | `2d platformer on blocks` | 2D side-on block steps |
+| underwater | `underwater hills` | thick water slows everything down |
+| deep space | `empty deep space` | nothing but you and some rocks |
+
+From the command line: `cargo run -p gm_app -- --example city --seed 9` or `--prompt "blocky moon hills"`.
+
+**Edit by chips.** Under "this world", every part is a chip: the content (`block world ×`, `new seed`, `+ content`) and the traits (`3d ×`, `gravity ×`, `+ trait`). Remove or add them and the world rebuilds. Sliders live under "fine-tune"; the hard laws the engine always enforces are under "safety net".
+
+**Fly.** 3D worlds: W/S thrust, A/D turn, up/down pitch, Q/E roll, space brake, with a chase camera. 2D worlds are a side-on slice of the same world: W/S thrust, A/D turn. Ships and rocks really collide with blocks, terrain, buildings and asteroids.
+
+**Nest worlds.** On the left, `+` makes a world inside a world (same traits, new seed), paid for out of its parent's budget; `x` deletes it and everything inside.
+
+## How it fits together
+
+- `gm_model` is the game-model seam: anything implementing `WorldModel` turns a description into a `Design`. Today it's a keyword model (offline, typo-tolerant, understands negation). A local LLM plugs in behind the same trait later.
+- `gm_worldgen` turns a `Recipe` (generator + seed) into content: collision, a 3D mesh and a 2D slice. Content is never stored or sent: multiplayer visitors get the 8-byte recipe and rebuild the world themselves.
+- `gm_laws` builds laws from traits; `gm_physics` moves bodies under those laws and collides them with the content.
 ## Multiplayer: no servers, only hosts
 
 Every player can host their own universe, and others visit it directly. You can host and visit at the same time: your universe keeps running for its visitors while you're away.
@@ -57,6 +78,8 @@ cargo run -p gm_app -- --visit 127.0.0.1 --name guest
 | `crates/gm_laws` | Laws of physics: soft dials, inheritance, hard laws |
 | `crates/gm_physics` | Physics step that obeys the laws |
 | `crates/gm_net` | Hosts-only multiplayer: UDP protocol, host and visitor |
+| `crates/gm_worldgen` | Procedural worlds from recipes: blocks, hills, asteroids, city |
+| `crates/gm_model` | The game-model seam: descriptions to world designs |
 | `crates/gm_app` | The app (eframe/egui for now) |
 | `tools/lockcheck` | Blocks AI edits to protected files |
 | `scripts/` | `setup.ps1`, `check.ps1`, `get-references.ps1`, git hooks |

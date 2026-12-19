@@ -1,19 +1,23 @@
 //! 3D view for 3D worlds: a chase camera behind the ship with perspective projection.
 //!
 //! Everything is computed relative to the ship in f64 (camera-relative rendering), so it stays
-//! precise however far the ship flies. This is a CPU renderer on top of egui's painter, enough
-//! for the starter; phase 4 replaces it with the wgpu renderer using the same camera maths.
+//! precise however far the ship flies. This is a CPU renderer on top of egui's painter with
+//! back-face culling, painter's-algorithm sorting, simple lighting and distance fog. Phase 4
+//! replaces it with the wgpu renderer using the same camera maths.
 
-use crate::ShipView;
+use crate::universe::PROP_RADIUS;
+use crate::Scene;
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke};
 use glam::{DQuat, DVec3};
 use gm_math::WorldPos;
-use gm_physics::Body;
+use gm_worldgen::Kind;
 
 /// Lattice spacing in metres. Divides the cell size exactly, so the lattice never seams.
 const LATTICE: f64 = 64.0;
 const LATTICE_REACH: i32 = 5;
 const NEAR: f64 = 0.5;
+/// Faces further than this are skipped.
+const DRAW_DISTANCE: f64 = 1100.0;
 
 /// A perspective camera positioned relative to an anchor (the ship).
 pub struct Camera {
@@ -115,13 +119,149 @@ fn stars() -> impl Iterator<Item = (DVec3, f32)> {
     })
 }
 
-/// Draws a 3D world from a chase camera behind `ship`, with other players' ships.
-/// `distance` is the camera distance in metres.
-pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], distance: f64) {
-    let cam = Camera::chase(ship.orientation, rect, distance);
+/// A polygon waiting to be drawn, sorted far to near.
+struct Poly {
+    depth: f64,
+    pts: Vec<Pos2>,
+    fill: Color32,
+    outline: Color32,
+}
 
-    // Stars: infinitely far, so they only move when the ship turns.
+struct Frame<'a> {
+    cam: &'a Camera,
+    light: DVec3,
+    sky: [u8; 3],
+    polys: Vec<Poly>,
+}
+
+impl Frame<'_> {
+    /// Adds a lit, fogged polygon if it faces the camera and is fully in front of it.
+    fn face(&mut self, v: &[DVec3], normal: DVec3, color: [u8; 3], outline: Color32) {
+        let center = v.iter().copied().sum::<DVec3>() / v.len() as f64;
+        let to_face = center - self.cam.eye;
+        let dist = to_face.length();
+        if dist > DRAW_DISTANCE || normal.dot(to_face) >= 0.0 {
+            return;
+        }
+        // Clip against the near plane (Sutherland-Hodgman), so faces that pass beside or
+        // under the camera are cut instead of vanishing.
+        let cam: Vec<DVec3> = v.iter().map(|p| self.cam.to_camera(*p)).collect();
+        let mut clipped = Vec::with_capacity(cam.len() + 2);
+        for i in 0..cam.len() {
+            let (a, b) = (cam[i], cam[(i + 1) % cam.len()]);
+            let (a_in, b_in) = (a.z > NEAR, b.z > NEAR);
+            if a_in {
+                clipped.push(a);
+            }
+            if a_in != b_in {
+                let t = (NEAR - a.z) / (b.z - a.z);
+                clipped.push(a + (b - a) * t);
+            }
+        }
+        if clipped.len() < 3 {
+            return;
+        }
+        let depth = clipped.iter().map(|c| c.z).sum::<f64>();
+        let count = clipped.len() as f64;
+        let mut pts: Vec<Pos2> = clipped
+            .iter()
+            .map(|c| self.cam.screen(DVec3::new(c.x, c.y, c.z.max(NEAR))))
+            .collect();
+        pts.dedup();
+        if pts.len() < 3 {
+            return;
+        }
+        let lit = 0.45 + 0.55 * normal.dot(self.light).max(0.0);
+        let fog = (dist / DRAW_DISTANCE).powf(1.5).clamp(0.0, 0.9);
+        let mix = |c: u8, s: u8| ((c as f64 * lit) * (1.0 - fog) + s as f64 * fog) as u8;
+        let fill = Color32::from_rgb(
+            mix(color[0], self.sky[0]),
+            mix(color[1], self.sky[1]),
+            mix(color[2], self.sky[2]),
+        );
+        self.polys.push(Poly {
+            depth: depth / count,
+            pts,
+            fill,
+            outline,
+        });
+    }
+
+    /// Adds a triangle mesh at `at` with `orientation`.
+    fn mesh(
+        &mut self,
+        verts: &[DVec3],
+        tris: &[[usize; 3]],
+        at: DVec3,
+        orientation: DQuat,
+        color: [u8; 3],
+        outline: Color32,
+    ) {
+        let w: Vec<DVec3> = verts.iter().map(|p| at + orientation * *p).collect();
+        for t in tris {
+            let (a, b, c) = (w[t[0]], w[t[1]], w[t[2]]);
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            self.face(&[a, b, c], n, color, outline);
+        }
+    }
+}
+
+const SHIP_VERTS: [DVec3; 5] = [
+    DVec3::new(6.0, 0.0, 0.0),
+    DVec3::new(-4.0, 4.5, 0.0),
+    DVec3::new(-4.0, -4.5, 0.0),
+    DVec3::new(-3.0, 0.0, 1.8),
+    DVec3::new(-3.0, 0.0, -0.9),
+];
+const SHIP_TRIS: [[usize; 3]; 6] = [
+    [0, 1, 3],
+    [0, 3, 2],
+    [0, 4, 1],
+    [0, 2, 4],
+    [1, 4, 3],
+    [2, 3, 4],
+];
+
+const R: f64 = PROP_RADIUS;
+const ROCK_VERTS: [DVec3; 6] = [
+    DVec3::new(R, 0.0, 0.0),
+    DVec3::new(-R, 0.0, 0.0),
+    DVec3::new(0.0, R, 0.0),
+    DVec3::new(0.0, -R, 0.0),
+    DVec3::new(0.0, 0.0, R),
+    DVec3::new(0.0, 0.0, -R),
+];
+const ROCK_TRIS: [[usize; 3]; 8] = [
+    [0, 2, 4],
+    [2, 1, 4],
+    [1, 3, 4],
+    [3, 0, 4],
+    [2, 0, 5],
+    [1, 2, 5],
+    [3, 1, 5],
+    [0, 3, 5],
+];
+
+/// Draws a 3D world from a chase camera behind the scene's ship.
+/// `distance` is the camera distance in metres.
+pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
+    let ship = scene.ship;
+    let cam = Camera::chase(ship.orientation, rect, distance);
+    let has_land = matches!(scene.content.recipe.kind, Kind::Blocks | Kind::Hills);
+    let sky = if scene.ground || has_land {
+        [24, 32, 52]
+    } else {
+        [8, 10, 18]
+    };
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(sky[0], sky[1], sky[2]));
+
+    // Stars: infinitely far, so they only move when the ship turns. With ground below,
+    // only the sky half has stars.
+    let solid_below = scene.ground || has_land;
     for (d, size) in stars() {
+        if solid_below && d.z < 0.02 {
+            continue;
+        }
         if let Some(p) = cam.project_direction(d) {
             if rect.contains(p) {
                 painter.circle_filled(p, size, Color32::from_rgb(150, 155, 175));
@@ -129,17 +269,23 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], dis
         }
     }
 
-    let ship_world = ship.pos.offset_from(&WorldPos::ORIGIN);
+    let me = ship.pos.offset_from(&WorldPos::ORIGIN);
+    let me = DVec3::new(me[0], me[1], me[2]);
 
-    // The z = 0 reference plane as a grid, if it's close enough to matter.
-    let plane_z = -ship_world[2];
-    if plane_z.abs() < 4000.0 {
+    // The z = 0 plane: solid ground (green) or a faint reference grid in open space. Worlds
+    // with their own land draw that instead.
+    let plane_z = -me.z;
+    if !has_land && plane_z.abs() < 4000.0 {
         let local = ship.pos.local_metres();
         let ox = local[0].rem_euclid(LATTICE);
         let oy = local[1].rem_euclid(LATTICE);
         let n: i32 = 12;
         let span = n as f64 * LATTICE;
-        let grid = Color32::from_rgb(40, 70, 110);
+        let grid = if scene.ground {
+            Color32::from_rgb(70, 160, 90)
+        } else {
+            Color32::from_rgb(40, 70, 110)
+        };
         for i in -n..=n {
             let x = i as f64 * LATTICE - ox;
             let y = i as f64 * LATTICE - oy;
@@ -160,28 +306,30 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], dis
         }
     }
 
-    // A lattice of points all around the ship, so movement in every direction is visible.
-    let local = ship.pos.local_metres();
-    let off = DVec3::new(
-        local[0].rem_euclid(LATTICE),
-        local[1].rem_euclid(LATTICE),
-        local[2].rem_euclid(LATTICE),
-    );
-    let reach = LATTICE_REACH as f64 * LATTICE;
-    let dust = Color32::from_rgb(120, 200, 255);
-    for i in -LATTICE_REACH..=LATTICE_REACH {
-        for j in -LATTICE_REACH..=LATTICE_REACH {
-            for k in -LATTICE_REACH..=LATTICE_REACH {
-                let p = DVec3::new(i as f64, j as f64, k as f64) * LATTICE - off;
-                let dist = p.length();
-                if dist > reach {
-                    continue;
-                }
-                if let Some((s, depth)) = cam.project(p) {
-                    if rect.contains(s) {
-                        let alpha = (1.0 - dist / reach).powf(0.6);
-                        let r = (90.0 / depth).clamp(1.2, 4.0) as f32;
-                        painter.circle_filled(s, r, faded(dust, alpha));
+    // In open space, a lattice of dust shows movement in every direction.
+    if !scene.ground && !has_land {
+        let local = ship.pos.local_metres();
+        let off = DVec3::new(
+            local[0].rem_euclid(LATTICE),
+            local[1].rem_euclid(LATTICE),
+            local[2].rem_euclid(LATTICE),
+        );
+        let reach = LATTICE_REACH as f64 * LATTICE;
+        let dust = Color32::from_rgb(120, 200, 255);
+        for i in -LATTICE_REACH..=LATTICE_REACH {
+            for j in -LATTICE_REACH..=LATTICE_REACH {
+                for k in -LATTICE_REACH..=LATTICE_REACH {
+                    let p = DVec3::new(i as f64, j as f64, k as f64) * LATTICE - off;
+                    let dist = p.length();
+                    if dist > reach {
+                        continue;
+                    }
+                    if let Some((s, depth)) = cam.project(p) {
+                        if rect.contains(s) {
+                            let alpha = (1.0 - dist / reach).powf(0.6);
+                            let r = (90.0 / depth).clamp(1.2, 4.0) as f32;
+                            painter.circle_filled(s, r, faded(dust, alpha));
+                        }
                     }
                 }
             }
@@ -189,9 +337,8 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], dis
     }
 
     // Origin axes: x red, y green, z blue.
-    let origin = DVec3::new(-ship_world[0], -ship_world[1], -ship_world[2]);
-    if origin.length() < 6000.0 {
-        let len = 40.0;
+    let origin = -me;
+    if origin.length() < 3000.0 {
         for (axis, color) in [
             (DVec3::X, Color32::from_rgb(220, 80, 80)),
             (DVec3::Y, Color32::from_rgb(80, 200, 110)),
@@ -200,38 +347,148 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], dis
             cam.line(
                 painter,
                 origin,
-                origin + axis * len,
+                origin + axis * 20.0,
                 Stroke::new(2.0_f32, color),
             );
         }
     }
 
-    // Velocity vector.
+    // Everything solid goes into one list, sorted far to near.
+    let mut frame = Frame {
+        cam: &cam,
+        light: DVec3::new(0.35, 0.25, 1.0).normalize(),
+        sky,
+        polys: Vec::new(),
+    };
+    let edge = Color32::from_black_alpha(60);
+    // Solid flat ground: tiles around the ship at height 0, aligned to the world grid.
+    if scene.ground && plane_z.abs() < 3000.0 {
+        let tile = 64.0;
+        let local = ship.pos.local_metres();
+        let (ox, oy) = (local[0].rem_euclid(tile), local[1].rem_euclid(tile));
+        let color = if scene.content.recipe.kind == Kind::City {
+            [66, 70, 78]
+        } else {
+            [70, 128, 76]
+        };
+        let z = plane_z - 0.05;
+        let n = 12;
+        for j in -n..n {
+            for i in -n..n {
+                let x0 = i as f64 * tile - ox;
+                let y0 = j as f64 * tile - oy;
+                let shade = if (i + j) % 2 == 0 { 1.0 } else { 0.93 };
+                let c = [
+                    (color[0] as f64 * shade) as u8,
+                    (color[1] as f64 * shade) as u8,
+                    (color[2] as f64 * shade) as u8,
+                ];
+                frame.face(
+                    &[
+                        DVec3::new(x0, y0, z),
+                        DVec3::new(x0 + tile, y0, z),
+                        DVec3::new(x0 + tile, y0 + tile, z),
+                        DVec3::new(x0, y0 + tile, z),
+                    ],
+                    DVec3::Z,
+                    c,
+                    Color32::from_black_alpha(25),
+                );
+            }
+        }
+    }
+    // The ground is always the lowest thing, so it's drawn first, under everything else.
+    let mut ground = std::mem::take(&mut frame.polys);
+    ground.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    for p in ground {
+        painter.add(egui::Shape::convex_polygon(
+            p.pts,
+            p.fill,
+            Stroke::new(0.6_f32, p.outline),
+        ));
+    }
+    for f in &scene.content.faces {
+        let v = [f.v[0] - me, f.v[1] - me, f.v[2] - me, f.v[3] - me];
+        let pts: &[DVec3] = if f.v[2] == f.v[3] { &v[..3] } else { &v };
+        frame.face(pts, f.normal, f.color, edge);
+    }
+    for p in scene.props {
+        let o = p.pos.offset_from(&WorldPos::ORIGIN);
+        let at = DVec3::new(o[0], o[1], o[2]) - me;
+        frame.mesh(
+            &ROCK_VERTS,
+            &ROCK_TRIS,
+            at,
+            p.orientation,
+            [160, 140, 116],
+            edge,
+        );
+    }
+    for other in scene.others {
+        let o = other.body.pos.offset_from(&WorldPos::ORIGIN);
+        let at = DVec3::new(o[0], o[1], o[2]) - me;
+        frame.mesh(
+            &SHIP_VERTS,
+            &SHIP_TRIS,
+            at,
+            other.body.orientation,
+            [90, 210, 230],
+            Color32::from_rgb(210, 245, 255),
+        );
+    }
+    let mut polys = std::mem::take(&mut frame.polys);
+    polys.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    for p in polys {
+        painter.add(egui::Shape::convex_polygon(
+            p.pts,
+            p.fill,
+            Stroke::new(0.6_f32, p.outline),
+        ));
+    }
+
+    // Shadow under the ship, a strong cue for height, then the ship itself on top.
+    let floor = scene
+        .content
+        .height_at(me.x, me.y)
+        .or(scene.ground.then_some(0.0));
+    if let Some(h) = floor {
+        let below = DVec3::new(0.0, 0.0, h - me.z + 0.2);
+        if below.z < 0.0 {
+            if let Some((s, depth)) = cam.project(below) {
+                let r = (180.0 / depth).clamp(2.0, 40.0) as f32;
+                let alpha = (1.0 - (-below.z / 80.0)).clamp(0.15, 0.6);
+                painter.circle_filled(s, r, Color32::from_black_alpha((alpha * 255.0) as u8));
+            }
+        }
+    }
+    frame.mesh(
+        &SHIP_VERTS,
+        &SHIP_TRIS,
+        DVec3::ZERO,
+        ship.orientation,
+        [230, 200, 90],
+        Color32::from_rgb(255, 245, 210),
+    );
+    let mut own = frame.polys;
+    own.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    for p in own {
+        painter.add(egui::Shape::convex_polygon(
+            p.pts,
+            p.fill,
+            Stroke::new(0.6_f32, p.outline),
+        ));
+    }
+
+    // Velocity vector and name labels on top.
     cam.line(
         painter,
         DVec3::ZERO,
         ship.vel * 0.5,
         Stroke::new(1.5_f32, Color32::from_rgb(120, 170, 255)),
     );
-
-    // Other players' ships, far ones first so near ones draw on top.
-    let mut placed: Vec<(f64, DVec3, &ShipView)> = others
-        .iter()
-        .map(|o| {
-            let d = o.body.pos.offset_from(&ship.pos);
-            let at = DVec3::new(d[0], d[1], d[2]);
-            ((at - cam.eye).length(), at, o)
-        })
-        .collect();
-    placed.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, at, other) in placed {
-        draw_ship(
-            painter,
-            &cam,
-            at,
-            other.body.orientation,
-            Color32::from_rgb(90, 210, 230),
-        );
+    for other in scene.others {
+        let o = other.body.pos.offset_from(&WorldPos::ORIGIN);
+        let at = DVec3::new(o[0], o[1], o[2]) - me;
         if let Some((label, _)) = cam.project(at + other.body.up() * 5.0) {
             if rect.contains(label) {
                 painter.text(
@@ -243,70 +500,6 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], dis
                 );
             }
         }
-    }
-
-    draw_ship(
-        painter,
-        &cam,
-        DVec3::ZERO,
-        ship.orientation,
-        Color32::from_rgb(230, 200, 90),
-    );
-}
-
-/// A small shaded ship mesh. Local axes: x forward, y left, z up.
-fn draw_ship(painter: &Painter, cam: &Camera, at: DVec3, orientation: DQuat, base: Color32) {
-    let v = [
-        DVec3::new(6.0, 0.0, 0.0),   // 0 nose
-        DVec3::new(-4.0, 4.5, 0.0),  // 1 left wing tip
-        DVec3::new(-4.0, -4.5, 0.0), // 2 right wing tip
-        DVec3::new(-3.0, 0.0, 1.8),  // 3 top fin
-        DVec3::new(-3.0, 0.0, -0.9), // 4 belly
-    ];
-    let faces = [
-        [0, 1, 3],
-        [0, 3, 2],
-        [0, 4, 1],
-        [0, 2, 4],
-        [1, 4, 3],
-        [2, 3, 4],
-    ];
-    let world: Vec<DVec3> = v.iter().map(|p| at + orientation * *p).collect();
-    let light = DVec3::new(0.4, 0.3, 1.0).normalize();
-    let mut tris: Vec<(f64, Vec<Pos2>, Color32)> = Vec::new();
-    for f in faces {
-        let (a, b, c) = (world[f[0]], world[f[1]], world[f[2]]);
-        let normal = (b - a).cross(c - a).normalize_or_zero();
-        let mut pts = Vec::with_capacity(3);
-        let mut depth = 0.0;
-        for p in [a, b, c] {
-            match cam.project(p) {
-                Some((s, d)) => {
-                    pts.push(s);
-                    depth += d;
-                }
-                None => break,
-            }
-        }
-        if pts.len() < 3 {
-            continue;
-        }
-        let shade = 0.35 + 0.65 * normal.dot(light).abs();
-        let color = Color32::from_rgb(
-            (base.r() as f64 * shade) as u8,
-            (base.g() as f64 * shade) as u8,
-            (base.b() as f64 * shade) as u8,
-        );
-        tris.push((depth, pts, color));
-    }
-    // Painter's algorithm: far faces first.
-    tris.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, pts, color) in tris {
-        painter.add(egui::Shape::convex_polygon(
-            pts,
-            color,
-            Stroke::new(0.8_f32, Color32::from_rgb(255, 245, 210)),
-        ));
     }
 }
 
@@ -334,5 +527,26 @@ mod tests {
         let (up, _) = cam.project(DVec3::new(200.0, 0.0, 50.0)).unwrap();
         assert!(left.x < centre.x, "+y (left) should draw left of centre");
         assert!(up.y < centre.y, "+z (up) should draw above centre");
+    }
+
+    #[test]
+    fn faces_pointing_away_are_culled() {
+        let cam = Camera::chase(DQuat::IDENTITY, rect(), 40.0);
+        let mut frame = Frame {
+            cam: &cam,
+            light: DVec3::Z,
+            sky: [0, 0, 0],
+            polys: Vec::new(),
+        };
+        // A wall ahead of the ship facing back toward the camera, and one facing away.
+        let wall = [
+            DVec3::new(100.0, -10.0, -10.0),
+            DVec3::new(100.0, 10.0, -10.0),
+            DVec3::new(100.0, 10.0, 10.0),
+            DVec3::new(100.0, -10.0, 10.0),
+        ];
+        frame.face(&wall, DVec3::NEG_X, [200, 200, 200], Color32::BLACK);
+        frame.face(&wall, DVec3::X, [200, 200, 200], Color32::BLACK);
+        assert_eq!(frame.polys.len(), 1);
     }
 }

@@ -260,6 +260,9 @@ mod tests {
                 world: 0,
                 world_name: "universe".into(),
                 three_d: true,
+                ground: false,
+                generator: 0,
+                seed: 0,
                 speed_limit: 100.0,
                 you: id,
                 ships: vec![ShipState {

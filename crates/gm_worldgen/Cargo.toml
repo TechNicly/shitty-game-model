@@ -1,0 +1,10 @@
+[package]
+name = "gm_worldgen"
+description = "Procedural worlds from recipes: block world, hills, asteroid field, city."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+gm_physics.workspace = true

@@ -7,6 +7,8 @@ members = [
     "crates/gm_laws",
     "crates/gm_physics",
     "crates/gm_net",
+    "crates/gm_worldgen",
+    "crates/gm_model",
     "crates/gm_app",
     "tools/lockcheck",
 ]
@@ -23,6 +25,8 @@ gm_governor = { path = "crates/gm_governor" }
 gm_laws = { path = "crates/gm_laws" }
 gm_physics = { path = "crates/gm_physics" }
 gm_net = { path = "crates/gm_net" }
+gm_worldgen = { path = "crates/gm_worldgen" }
+gm_model = { path = "crates/gm_model" }
 glam = "0.29"
 eframe = "0.31"
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +37,10 @@ walkdir = "2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Light optimisation for our own crates so the CPU renderer stays smooth in debug builds.
+[profile.dev]
+opt-level = 1
 
 # Optimise dependencies even in debug builds so the app stays smooth while developing.
 [profile.dev.package."*"]

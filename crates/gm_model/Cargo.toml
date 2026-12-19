@@ -1,0 +1,10 @@
+﻿[package]
+name = "gm_model"
+description = "The game model seam: turns a description into a world design. Keyword model today, local LLM later."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gm_laws.workspace = true
+gm_worldgen.workspace = true

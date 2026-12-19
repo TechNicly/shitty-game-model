@@ -15,6 +15,7 @@ The starter already covers part of the plan. Prompt numbers match `docs/gemini-p
 | 08 budget tree | Started: run it to add atomics and the full quota set; the existing tests must keep passing |
 | 09–13 | Run them |
 | 24 gm_laws | Started: run it to extend the existing crate |
+| 43 gm_scene_ir, 47–50 game model | Started: `gm_worldgen` (recipes, generators, collision, meshes) and `gm_model` (the `WorldModel` seam with a keyword model and examples) exist. The local LLM from phase 8 should implement `gm_model::WorldModel` and output a `Design`; map generators should be added as new `gm_worldgen::Kind`s |
 | 33–34 gm_net transport and replication | Started: `gm_net` already has the dispersed host/visitor model over UDP. Run these to add QUIC, delta compression and client prediction behind the same `Host`/`Visitor` API, keeping hosts-only (no central server) |
 | 52–54 laws panel, universe map, deletion | The starter has simple versions in `gm_app`; these prompts build the real ones in `gm_edit` |
 

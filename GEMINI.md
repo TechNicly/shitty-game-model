@@ -27,13 +27,20 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 - `gm_governor`: `BudgetTree` (carve child quotas, charge, refund, remove subtree). Plain `&mut` for now.
 - `gm_laws`: `Laws`, presets, `LawRanges` with parent inheritance, hard-law enforcement.
 - `gm_physics`: every body is fully 3D (position, velocity, orientation quaternion). `pilot` turns controls into rotation and thrust; `step` moves bodies under the laws. In 2D worlds the host holds bodies on the z = 0 plane and only allows rotation around z. Axes: x forward, y left, z up.
-- `gm_app`: eframe/egui shell with a universe tree, laws panel and a flyable ship. The world's dimensions law picks the view: `view3d` (chase camera, CPU perspective renderer) or `view2d` (top-down). Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI and the same camera maths.
+- `gm_app`: eframe/egui shell: universe tree and multiplayer (left), world panel with the describe box, examples and chips (right), and the view. The world's dimensions law picks `view3d` (chase camera, CPU renderer with clipping, culling, lighting, fog) or `view2d` (side-on slice). Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI and the same camera maths.
+
+- `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM1`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
+- `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
+- `gm_worldgen`: `Recipe { kind, seed }` -> `Content` (collision via `gm_physics::Collider`, face list for 3D, side slice for 2D). Generators: Empty, Blocks, Hills, Asteroids, City. Deterministic: same recipe, same world.
+- `gm_model`: the game-model seam. `WorldModel::interpret(text) -> Design`; `apply(spec, design) -> WorldSpec`. `KeywordModel` today (typos, negation, phrases, seeds, rerolls). `EXAMPLES` are prompts plus seeds. A local LLM must implement the same trait and only ever produce a `Design`.
+- `gm_laws::traits`: stackable traits, one per group, composed into `Laws`.
+- `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.
 
 ## Dimensions rule
 The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
-- `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM1`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
-- `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
-- `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.
+
+## World rule
+A world is a `WorldSpec` (traits + recipe). Never store or send generated content; store and send the recipe and regenerate.
 
 ## Multiplayer rule
 Keep the dispersed model: hosts only, no central server. Anything a visitor sends is input, never state. Phase 7 replaces the UDP transport with QUIC and Steam relay behind the same `Host`/`Visitor` API.
