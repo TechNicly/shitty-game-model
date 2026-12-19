@@ -165,7 +165,10 @@ fn advance(
     dt: f64,
 ) {
     let input = match controls {
-        Some(c) => gm_physics::pilot(body, laws, c, &Handling::default(), dt),
+        Some(c) => {
+            gm_physics::try_jump(body, laws, c, content, radius);
+            gm_physics::pilot(body, laws, c, &Handling::default(), dt)
+        }
         None => DVec3::ZERO,
     };
     for v in gm_physics::step(body, laws, limits, input, dt) {

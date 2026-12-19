@@ -29,7 +29,7 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 - `gm_physics`: every body is fully 3D (position, velocity, orientation quaternion). `pilot` turns controls into rotation and thrust; `step` moves bodies under the laws. In 2D worlds the host holds bodies on the z = 0 plane and only allows rotation around z. Axes: x forward, y left, z up.
 - `gm_app`: eframe/egui shell: universe tree and multiplayer (left), world panel with the describe box, examples and chips (right), and the view. The world's dimensions law picks `view3d` (chase camera, CPU renderer with clipping, culling, lighting, fog) or `view2d` (side-on slice). Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI and the same camera maths.
 
-- `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM1`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
+- `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM2`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
 - `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
 - `gm_worldgen`: `Recipe { kind, seed }` -> `Content`, an endless deterministic function: exact collision (`gm_physics::Collider`) and heights on demand, `chunk_faces(cx, cy, lod)` meshes in 64 m chunks at two detail levels, `slice(x0, x1)` for 2D. Generators: Empty, Blocks, Hills, Asteroids, City. `stream::Streamer` builds chunks on background threads nearest first, coarse then fine, growing view and detail up to a `Quality` ceiling and face budget.
 - `gm_model`: the game-model seam. `WorldModel::interpret(text) -> Design`; `apply(spec, design) -> WorldSpec`. `KeywordModel` today (typos, negation, phrases, seeds, rerolls). `EXAMPLES` are prompts plus seeds. A local LLM must implement the same trait and only ever produce a `Design`.
@@ -39,6 +39,9 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 
 ## Dimensions rule
 The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
+
+## Controls rule
+Controls come from the control model (`gm_physics::ControlScheme::for_laws`), never hard-coded per screen: free flight in 3D, ground (space = jump) in 3D with gravity, flight on a 2D plane, platformer (A/D run, space or W jump) in 2D with gravity. A new law that changes how a world feels must pick or add a scheme there, and the HUD shows `scheme.help()`. Jumps only act when `grounded`, and the host applies them for visitors.
 
 ## Handoff rule
 Read `docs/HANDOFF.md` before touching `gm_model` or `gm_infer`. Model output must stay constrained to the engine vocabulary and pass through the same parser as typed words; explicit typed words override the model; keep the round-trip and held-out tests passing and update the measurements table when results change.

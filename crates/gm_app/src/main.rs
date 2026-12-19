@@ -25,7 +25,7 @@ use gm_laws::traits::{self, Group, TRAITS};
 use gm_laws::{Dimensions, GravityMode, PhysicsModel};
 use gm_math::WorldPos;
 use gm_model::{KeywordModel, WorldModel, WorldSpec, EXAMPLES};
-use gm_physics::{Body, Controls};
+use gm_physics::{Body, ControlScheme, Controls};
 use gm_worldgen::stream::{Quality, Streamer, TIERS};
 use gm_worldgen::{Content, Face, Kind};
 use multiplayer::Multiplayer;
@@ -97,30 +97,44 @@ struct App {
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
-fn read_controls(i: &egui::InputState, dims: Dimensions) -> Controls {
+fn read_controls(i: &egui::InputState, scheme: ControlScheme) -> Controls {
     let axis = |pos: bool, neg: bool| (pos as i32 - neg as i32) as f64;
-    match dims {
-        Dimensions::Two => Controls {
+    let left = i.key_down(Key::A) || i.key_down(Key::ArrowLeft);
+    let right = i.key_down(Key::D) || i.key_down(Key::ArrowRight);
+    let space = i.key_down(Key::Space);
+    let shift = i.modifiers.shift;
+    match scheme {
+        ControlScheme::Flight2D => Controls {
             thrust: axis(
                 i.key_down(Key::W) || i.key_down(Key::ArrowUp),
                 i.key_down(Key::S) || i.key_down(Key::ArrowDown),
             ),
-            yaw: axis(
-                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
-                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
-            ),
-            brake: i.key_down(Key::Space),
+            yaw: axis(left, right),
+            brake: space,
             ..Default::default()
         },
-        Dimensions::Three => Controls {
+        ControlScheme::Platformer2D => Controls {
+            strafe: axis(right, left),
+            jump: space || i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+            brake: shift,
+            ..Default::default()
+        },
+        ControlScheme::Flight3D => Controls {
             thrust: axis(i.key_down(Key::W), i.key_down(Key::S)),
-            yaw: axis(
-                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
-                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
-            ),
+            yaw: axis(left, right),
             pitch: axis(i.key_down(Key::ArrowUp), i.key_down(Key::ArrowDown)),
             roll: axis(i.key_down(Key::E), i.key_down(Key::Q)),
-            brake: i.key_down(Key::Space),
+            brake: space,
+            ..Default::default()
+        },
+        ControlScheme::Ground3D => Controls {
+            thrust: axis(i.key_down(Key::W), i.key_down(Key::S)),
+            yaw: axis(left, right),
+            pitch: axis(i.key_down(Key::ArrowUp), i.key_down(Key::ArrowDown)),
+            roll: axis(i.key_down(Key::E), i.key_down(Key::Q)),
+            jump: space,
+            brake: shift,
+            ..Default::default()
         },
     }
 }
@@ -338,21 +352,13 @@ impl App {
         let typing = ctx.wants_keyboard_input();
 
         // While visiting, the controls fly our ship in the other host's world, so read them
-        // with that world's dimensions. Our own ship stays parked at home.
+        // with that world's control scheme. Our own ship stays parked at home.
         let visiting = self.net.is_visiting();
-        let dims = match self.net.remote_view() {
-            Some(r) if r.snapshot.three_d => Dimensions::Three,
-            Some(_) => Dimensions::Two,
-            None => self
-                .universe
-                .world(self.selected)
-                .map(|w| w.laws.dimensions)
-                .unwrap_or(Dimensions::Three),
-        };
+        let scheme = self.current_scheme();
         let controls = if typing {
             Controls::default()
         } else {
-            ctx.input(|i| read_controls(i, dims))
+            ctx.input(|i| read_controls(i, scheme))
         };
         let own = if visiting {
             Controls::default()
@@ -832,6 +838,23 @@ impl App {
         }
     }
 
+    /// The control model's choice for whatever world is on screen.
+    fn current_scheme(&self) -> ControlScheme {
+        if let Some(r) = self.net.remote_view() {
+            // Visiting: the snapshot says whether the host's world is 3D and has ground.
+            return match (r.snapshot.three_d, r.snapshot.ground) {
+                (true, false) => ControlScheme::Flight3D,
+                (true, true) => ControlScheme::Ground3D,
+                (false, false) => ControlScheme::Flight2D,
+                (false, true) => ControlScheme::Platformer2D,
+            };
+        }
+        self.universe
+            .world(self.selected)
+            .map(|w| ControlScheme::for_laws(&w.laws))
+            .unwrap_or(ControlScheme::Flight3D)
+    }
+
     fn draw_scene(
         &self,
         painter: &egui::Painter,
@@ -841,20 +864,19 @@ impl App {
         title: &str,
         line: &str,
     ) {
-        let (mode, controls) = match dims {
+        let mode = match dims {
             Dimensions::Two => {
                 view2d::draw(painter, rect, scene, self.zoom);
-                ("2d", "W/S thrust  A/D turn  space brake")
+                "2d"
             }
             Dimensions::Three => {
                 let distance = (240.0 / self.zoom as f64).clamp(8.0, 400.0);
                 view3d::draw(painter, rect, scene, distance);
-                (
-                    "3d",
-                    "W/S thrust  A/D turn  up/down pitch  Q/E roll  space brake",
-                )
+                "3d"
             }
         };
+        let scheme = self.current_scheme();
+        let controls = format!("{} controls:  {}", scheme.label(), scheme.help());
         let detail = match (&self.stream, dims) {
             (Some(s), Dimensions::Three) => format!(
                 "\n{} · quality {}",

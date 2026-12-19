@@ -67,6 +67,69 @@ pub struct Controls {
     pub roll: f64,
     /// Thrust against the current velocity.
     pub brake: bool,
+    /// Jump: only acts when standing on something (see [`jump_speed`]).
+    pub jump: bool,
+    /// Run right (+) or left (-) along the world's x axis. Used by the platformer scheme.
+    pub strafe: f64,
+}
+
+/// The control model: which way of steering suits a world. It's chosen from the world's laws,
+/// so every world, including generated ones, gets controls that make sense for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlScheme {
+    /// Free flight in 3D: thrust, turn, pitch, roll, brake.
+    Flight3D,
+    /// 3D with gravity and ground: drive, turn, jump, pitch up to take off.
+    Ground3D,
+    /// Free flight on a 2D plane: thrust, turn, brake.
+    Flight2D,
+    /// 2D with gravity: run left and right, jump.
+    Platformer2D,
+}
+
+impl ControlScheme {
+    /// Picks the scheme for a world.
+    pub fn for_laws(laws: &Laws) -> Self {
+        let grounded_world = laws.gravity_mode == GravityMode::Uniform && laws.gravity > 0.0;
+        match (laws.dimensions, grounded_world) {
+            (Dimensions::Three, false) => ControlScheme::Flight3D,
+            (Dimensions::Three, true) => ControlScheme::Ground3D,
+            (Dimensions::Two, false) => ControlScheme::Flight2D,
+            (Dimensions::Two, true) => ControlScheme::Platformer2D,
+        }
+    }
+
+    /// The keys, for the on-screen help.
+    pub fn help(self) -> &'static str {
+        match self {
+            ControlScheme::Flight3D => "W/S thrust  A/D turn  up/down pitch  Q/E roll  space brake",
+            ControlScheme::Ground3D => {
+                "W/S drive  A/D turn  space jump  up/down pitch (to take off)  shift brake"
+            }
+            ControlScheme::Flight2D => "W/S thrust  A/D turn  space brake",
+            ControlScheme::Platformer2D => "A/D run  space or W jump  shift brake",
+        }
+    }
+
+    /// A short name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ControlScheme::Flight3D => "flight",
+            ControlScheme::Ground3D => "ground",
+            ControlScheme::Flight2D => "flight 2d",
+            ControlScheme::Platformer2D => "platformer",
+        }
+    }
+}
+
+/// Take-off speed for a jump about four metres high under the world's gravity.
+pub fn jump_speed(laws: &Laws) -> f64 {
+    let g = if laws.gravity_mode == GravityMode::Uniform {
+        laws.gravity.max(0.0)
+    } else {
+        0.0
+    };
+    (2.0 * g * 4.0).sqrt().max(4.0)
 }
 
 /// How strongly a body responds to controls.
@@ -115,6 +178,19 @@ pub fn pilot(
             0.0
         }
     };
+    // Platformer: run along x and face the way you're running.
+    if ControlScheme::for_laws(laws) == ControlScheme::Platformer2D {
+        let run = clamp(controls.strafe);
+        if run != 0.0 {
+            body.orientation =
+                DQuat::from_rotation_z(if run > 0.0 { 0.0 } else { std::f64::consts::PI });
+        }
+        let mut accel = DVec3::X * run * handling.accel;
+        if controls.brake {
+            accel -= DVec3::new(body.vel.x, 0.0, 0.0).normalize_or_zero() * handling.accel;
+        }
+        return accel;
+    }
     let mut q = body.orientation * DQuat::from_rotation_z(clamp(controls.yaw) * turn);
     if laws.dimensions == Dimensions::Three {
         q = q
@@ -276,6 +352,42 @@ pub fn collide(body: &mut Body, laws: &Laws, world: &dyn Collider, radius: f64) 
         let tangent = body.vel - normal * body.vel.dot(normal);
         body.vel -= tangent * 0.02;
     }
+}
+
+/// True if a body of `radius` is standing on solid geometry or flat ground: probing a little
+/// below it touches something.
+pub fn grounded(body: &Body, laws: &Laws, world: &dyn Collider, radius: f64) -> bool {
+    let o = body.pos.offset_from(&WorldPos::ORIGIN);
+    let axis = up_axis(laws);
+    if laws.ground && o[axis] <= radius + 0.5 {
+        return true;
+    }
+    let p = if laws.dimensions == Dimensions::Two {
+        DVec3::new(o[0], 0.0, o[1])
+    } else {
+        DVec3::new(o[0], o[1], o[2])
+    };
+    world.resolve(p - DVec3::Z * 0.5, radius).is_some()
+}
+
+/// Applies a jump if `controls.jump` is held and the body is standing on something.
+/// Returns true if it jumped.
+pub fn try_jump(
+    body: &mut Body,
+    laws: &Laws,
+    controls: &Controls,
+    world: &dyn Collider,
+    radius: f64,
+) -> bool {
+    if !controls.jump || !grounded(body, laws, world, radius) {
+        return false;
+    }
+    let up = -gravity_direction(laws);
+    let v = jump_speed(laws);
+    if body.vel.dot(up) < v {
+        body.vel += up * (v - body.vel.dot(up));
+    }
+    true
 }
 
 /// The axis ground sits on: height is y in 2D (side-on) and z in 3D.
@@ -542,6 +654,79 @@ mod tests {
         }
         let y = b.pos.offset_from(&WorldPos::ORIGIN)[1];
         assert!((y - 22.0).abs() < 0.5, "2D body resting at {y}");
+    }
+
+    #[test]
+    fn each_world_gets_fitting_controls() {
+        use gm_laws::traits::compose;
+        assert_eq!(
+            ControlScheme::for_laws(&compose(&["3d", "zero-g"])),
+            ControlScheme::Flight3D
+        );
+        assert_eq!(
+            ControlScheme::for_laws(&compose(&["3d", "gravity"])),
+            ControlScheme::Ground3D
+        );
+        assert_eq!(
+            ControlScheme::for_laws(&compose(&["2d", "zero-g"])),
+            ControlScheme::Flight2D
+        );
+        assert_eq!(
+            ControlScheme::for_laws(&compose(&["2d", "heavy"])),
+            ControlScheme::Platformer2D
+        );
+        assert!(ControlScheme::Ground3D.help().contains("space jump"));
+        assert!(ControlScheme::Flight3D.help().contains("space brake"));
+    }
+
+    #[test]
+    fn platformer_runs_along_x_and_faces_that_way() {
+        let laws = gm_laws::traits::compose(&["2d", "gravity", "arcade"]);
+        let mut b = Body::at(WorldPos::ORIGIN);
+        fly(
+            &mut b,
+            &laws,
+            Controls {
+                strafe: -1.0,
+                ..Default::default()
+            },
+            60,
+        );
+        assert!(b.pos.offset_from(&WorldPos::ORIGIN)[0] < -5.0);
+        assert!(b.forward().x < -0.99);
+    }
+
+    #[test]
+    fn you_can_only_jump_off_something() {
+        let laws = gm_laws::traits::compose(&["3d", "gravity", "sticky"]);
+        let jump = Controls {
+            jump: true,
+            ..Default::default()
+        };
+        // Standing on the crate: jumps.
+        let mut b = Body::at(WorldPos::from_metres([0.0, 0.0, 22.0]).unwrap());
+        assert!(try_jump(&mut b, &laws, &jump, &Crate, 2.0));
+        assert!(b.vel.z > 5.0);
+        // In mid-air: no double jump.
+        let mut air = Body::at(WorldPos::from_metres([0.0, 0.0, 60.0]).unwrap());
+        assert!(!try_jump(&mut air, &laws, &jump, &Crate, 2.0));
+        assert_eq!(air.vel.z, 0.0);
+        // On flat ground in a 2D platformer.
+        let plat = gm_laws::traits::compose(&["2d", "gravity"]);
+        let mut p = Body::at(WorldPos::from_metres([500.0, 2.0, 0.0]).unwrap());
+        assert!(try_jump(&mut p, &plat, &jump, &NoCollider, 2.0));
+        assert!(p.vel.y > 5.0);
+    }
+
+    #[test]
+    fn jumps_are_higher_in_low_gravity_but_never_tiny() {
+        let moon = jump_speed(&gm_laws::traits::compose(&["low-g"]));
+        let heavy = jump_speed(&gm_laws::traits::compose(&["heavy"]));
+        assert!(
+            heavy > moon,
+            "takeoff speed scales with gravity so jump height stays similar"
+        );
+        assert!(jump_speed(&gm_laws::traits::compose(&["zero-g"])) >= 4.0);
     }
 
     #[test]

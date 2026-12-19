@@ -1,11 +1,11 @@
 //! The wire protocol: small, versioned, little-endian messages.
 //!
-//! Every packet starts with the 4-byte magic `SGM1` (the 1 is the protocol version) and a
+//! Every packet starts with the 4-byte magic `SGM2` (the 2 is the protocol version) and a
 //! message type byte. Decoding never panics: anything malformed decodes to `None` and is
 //! dropped.
 
 /// Packet prefix; the last byte is the protocol version.
-pub const MAGIC: [u8; 4] = *b"SGM1";
+pub const MAGIC: [u8; 4] = *b"SGM2";
 /// Longest name in bytes. Longer names are cut at a character boundary.
 pub const MAX_NAME: usize = 16;
 /// Most ships in one snapshot, which keeps packets under a safe UDP size.
@@ -26,6 +26,10 @@ pub struct InputState {
     pub roll: i8,
     /// Brake button.
     pub brake: bool,
+    /// Run right (+) or left (-), for platformers.
+    pub strafe: i8,
+    /// Jump button. The host decides whether the player is standing on something.
+    pub jump: bool,
 }
 
 impl InputState {
@@ -270,7 +274,8 @@ impl Msg {
                 w.i8(input.yaw);
                 w.i8(input.pitch);
                 w.i8(input.roll);
-                w.u8(input.brake as u8);
+                w.i8(input.strafe);
+                w.u8(input.brake as u8 | (input.jump as u8) << 1);
             }
             Msg::SwitchWorld { world } => {
                 w.u8(T_SWITCH);
@@ -349,7 +354,15 @@ impl Msg {
                     yaw: r.i8()?,
                     pitch: r.i8()?,
                     roll: r.i8()?,
-                    brake: r.u8()? != 0,
+                    strafe: r.i8()?,
+                    ..{
+                        let b = r.u8()?;
+                        InputState {
+                            brake: b & 1 != 0,
+                            jump: b & 2 != 0,
+                            ..Default::default()
+                        }
+                    }
                 },
             },
             T_SWITCH => Msg::SwitchWorld { world: r.u32()? },
@@ -456,6 +469,8 @@ mod tests {
                     pitch: 5,
                     roll: 0,
                     brake: true,
+                    strafe: -40,
+                    jump: true,
                 },
             },
             Msg::SwitchWorld { world: 2 },
@@ -514,8 +529,8 @@ mod tests {
     #[test]
     fn garbage_and_other_versions_are_rejected() {
         assert_eq!(Msg::decode(b""), None);
-        assert_eq!(Msg::decode(b"SGM2\x08"), None);
-        assert_eq!(Msg::decode(b"SGM1\xff"), None);
+        assert_eq!(Msg::decode(b"SGM1\x08"), None);
+        assert_eq!(Msg::decode(b"SGM2\xff"), None);
         let mut extra = Msg::Bye.encode();
         extra.push(0);
         assert_eq!(Msg::decode(&extra), None);

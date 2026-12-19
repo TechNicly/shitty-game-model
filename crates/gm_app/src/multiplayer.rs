@@ -81,6 +81,8 @@ fn controls_to_wire(c: &Controls) -> InputState {
         pitch: InputState::axis_to_wire(c.pitch),
         roll: InputState::axis_to_wire(c.roll),
         brake: c.brake,
+        strafe: InputState::axis_to_wire(c.strafe),
+        jump: c.jump,
     }
 }
 
@@ -91,6 +93,8 @@ fn controls_from_wire(i: &InputState) -> Controls {
         pitch: InputState::axis_from_wire(i.pitch),
         roll: InputState::axis_from_wire(i.roll),
         brake: i.brake,
+        strafe: InputState::axis_from_wire(i.strafe),
+        jump: i.jump,
     }
 }
 
@@ -494,12 +498,16 @@ mod tests {
             pitch: 0.5,
             roll: 0.0,
             brake: true,
+            strafe: -1.0,
+            jump: true,
         };
         let back = controls_from_wire(&controls_to_wire(&c));
         assert_eq!(back.thrust, 1.0);
         assert_eq!(back.yaw, -1.0);
         assert!((back.pitch - 0.5).abs() < 0.01);
         assert!(back.brake);
+        assert_eq!(back.strafe, -1.0);
+        assert!(back.jump);
     }
 
     #[test]
