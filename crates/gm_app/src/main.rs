@@ -102,8 +102,10 @@ struct App {
     last_reading: Option<(String, WorldSpec, Instant)>,
     /// Streams the visible world in around the ship and keeps refining it.
     stream: Option<Streamer>,
-    /// Quality ceiling, 0 (shitty) to 3 (best).
+    /// Quality ceiling, 0 (shitty) to 3 (best). Also how hard the sub-models iterate.
     quality: u8,
+    /// Per-sub-model iterations from the advanced panel, overriding the quality tier's.
+    effort: Option<gm_gamemodel::Effort>,
     /// The conversation so far: what you typed and what happened.
     log: Vec<(String, String)>,
     /// The log line waiting for the local model's reading, and the placeholder in it.
@@ -238,6 +240,7 @@ impl App {
             trainer: None,
             pad_was: (false, false, false),
             quality: 2,
+            effort: None,
             toast: Some((
                 "welcome! type anything in the box on the right: a world, things to add, or where to go"
                     .into(),
@@ -430,7 +433,9 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
         // The quality slider is also how hard the sub-models iterate.
-        let effort = gm_gamemodel::Effort::tier(self.quality);
+        let effort = self
+            .effort
+            .unwrap_or_else(|| gm_gamemodel::Effort::tier(self.quality));
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let made = model.make_with(&prompt, seed, effort);
@@ -1066,10 +1071,34 @@ impl App {
         if q != self.quality {
             self.quality = q;
             self.say(format!(
-                "quality: {} (the world refines up to this)",
+                "quality: {} (the world refines up to this, and games get more tries)",
                 TIERS[q as usize]
             ));
         }
+        // Advanced: how many times each sub-model generates and gets checked.
+        egui::CollapsingHeader::new("advanced: iterations per sub-model")
+            .default_open(false)
+            .show(ui, |ui| {
+                let tier = gm_gamemodel::Effort::tier(self.quality);
+                let mut e = self.effort.unwrap_or(tier);
+                ui.small("each try is generated, then checked; the first that passes is kept");
+                ui.add(
+                    egui::Slider::new(&mut e.game_tries, 1..=16)
+                        .text("game model: write + story check"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut e.map_tries, 1..=16)
+                        .text("map model: draw + reach check"),
+                );
+                ui.small("behaviour, engine and ui models: not built yet");
+                if e != self.effort.unwrap_or(tier) {
+                    self.effort = Some(e);
+                }
+                if self.effort.is_some() && ui.small_button("back to the quality slider").clicked()
+                {
+                    self.effort = None;
+                }
+            });
 
         // Examples: each is just a prompt plus a seed.
         ui.separator();
