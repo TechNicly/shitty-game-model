@@ -1,0 +1,9 @@
+[package]
+name = "gm_laws"
+description = "Per-world laws of physics: hard laws that always hold, soft laws as dials."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true

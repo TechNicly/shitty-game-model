@@ -1,0 +1,7 @@
+# Protected paths. AI changes to these are blocked by the pre-commit hook.
+# Add a path after it passes its review gate, then lock it as a human commit:
+#   $env:GM_HUMAN_COMMIT=1; cargo run -p lockcheck -- --update; git commit -am "lock"; Remove-Item Env:GM_HUMAN_COMMIT
+
+protected = []
+
+[hashes]

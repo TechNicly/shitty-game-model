@@ -1,0 +1,31 @@
+# GEMINI.md: rules for every prompt
+
+This repo is **shitty game model**: a custom Rust engine where a local game model builds games and the engine protects the players. The full plan is in `docs/shitty-game-model-plan.pdf`; the prompts in order are in `docs/gemini-prompts.txt`; `docs/NEXT.md` says which ones the starter already covered.
+
+## Layout
+- Engine crates in `crates/` (all named `gm_*`), the guest SDK in `sdk/`, games in `games/`, tools in `tools/`.
+- One Cargo workspace. Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.
+
+## Rules
+1. Rust 2021, stable toolchain only.
+2. Data-oriented design: components in struct-of-arrays storage, no trait objects in hot loops.
+3. No `unsafe` outside `crates/gm_simd` and `crates/gm_core/src/alloc`; every `unsafe` block needs a `// SAFETY:` comment.
+4. No `unwrap` or `expect` in library code (tests are fine). Return typed errors.
+5. Every public item has a doc comment. Every crate has unit tests.
+6. All world positions use `gm_math::WorldPos`, never raw f32. All time uses `gm_core::Tick`, never accumulated f32 seconds.
+7. Every physics constant comes from `gm_laws::Laws`; hard laws from `gm_laws` are enforced after every physics step.
+8. All guest memory, CPU and child worlds go through `gm_governor` budgets.
+9. All AI inference runs locally through `gm_infer`. Model code may never use the network. Python is allowed only in `tools/train`.
+10. Never edit a path listed under `protected` in `LOCK.toml`.
+11. Never copy code from GPL-licensed sources (see `docs/REFERENCES.md`); only learn from them.
+12. Never add another engine, framework or competing architecture. Prefer crates already in the workspace.
+13. After every change, `scripts/check.ps1` must pass: format, clippy with warnings as errors, tests, lockcheck.
+
+## Current state (starter)
+- `gm_math`: `WorldPos` (integer cell + 1/1024 m fixed point), tested to 100,000 light years.
+- `gm_core`: `Tick`, `TickClock` (exact fixed timestep, no drift).
+- `gm_governor`: `BudgetTree` (carve child quotas, charge, refund, remove subtree). Plain `&mut` for now.
+- `gm_laws`: `Laws`, presets, `LawRanges` with parent inheritance, hard-law enforcement.
+- `gm_physics`: one-body step that obeys laws and carries sub-millimetre motion between ticks.
+- `gm_app`: eframe/egui shell with a universe tree, laws panel and a flyable ship. Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI.
+- `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.
