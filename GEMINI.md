@@ -31,7 +31,7 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 
 - `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM1`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
 - `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
-- `gm_worldgen`: `Recipe { kind, seed }` -> `Content` (collision via `gm_physics::Collider`, face list for 3D, side slice for 2D). Generators: Empty, Blocks, Hills, Asteroids, City. Deterministic: same recipe, same world.
+- `gm_worldgen`: `Recipe { kind, seed }` -> `Content`, an endless deterministic function: exact collision (`gm_physics::Collider`) and heights on demand, `chunk_faces(cx, cy, lod)` meshes in 64 m chunks at two detail levels, `slice(x0, x1)` for 2D. Generators: Empty, Blocks, Hills, Asteroids, City. `stream::Streamer` builds chunks on background threads nearest first, coarse then fine, growing view and detail up to a `Quality` ceiling and face budget.
 - `gm_model`: the game-model seam. `WorldModel::interpret(text) -> Design`; `apply(spec, design) -> WorldSpec`. `KeywordModel` today (typos, negation, phrases, seeds, rerolls). `EXAMPLES` are prompts plus seeds. A local LLM must implement the same trait and only ever produce a `Design`.
 - `gm_infer`: local LLM (Candle, Qwen2 GGUF, CPU). `AnswerGrammar` constrains every generated token to engine words; `Answer` carries a confidence; the system prompt's attention cache is computed once (prefix caching, vendored `qwen2.rs` with `Clone`); `Worker` runs it on a thread; `LlmWorldModel` implements `WorldModel`. No networking dependencies.
 - `gm_laws::traits`: stackable traits, one per group, composed into `Laws`.
@@ -42,6 +42,9 @@ The dimensions law is the single source of truth. Never build a feature that ass
 
 ## Handoff rule
 Read `docs/HANDOFF.md` before touching `gm_model` or `gm_infer`. Model output must stay constrained to the engine vocabulary and pass through the same parser as typed words; explicit typed words override the model; keep the round-trip and held-out tests passing and update the measurements table when results change.
+
+## Streaming rule
+Never make the player wait: show something immediately, refine in the background, nearest and most important first, up to the quality ceiling. All local; nothing is downloaded at runtime.
 
 ## World rule
 A world is a `WorldSpec` (traits + recipe). Never store or send generated content; store and send the recipe and regenerate.

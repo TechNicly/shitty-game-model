@@ -46,6 +46,14 @@ Research: prompt and prefix caching as used by vLLM (Kwon et al. 2023, "PagedAtt
 
 **Never blocks the game.** The model runs on its own thread (`gm_infer::Worker`). The live preview while typing is the instant keyword reading; pressing enter asks the model. Text entered while the model is still loading is answered by keywords immediately and refined by the model once it's ready.
 
+## How it improves with use
+
+**Corrections become worked examples.** When the model builds a world and the player changes a chip within two minutes, the engine records "this description meant this world" (`gm_infer::add_learned`): the answer must be valid in the answer language, the text is sanitised, a newer correction replaces an older one for the same text, and at most 24 are kept. They're saved to `models\learned.tsv` and added as the last worked examples in the prompt, where they count most, and the prefix cache is rebuilt with them. Nothing is retrained and nothing leaves the PC. This is in-context learning from feedback.
+
+**Answers are remembered.** A description the model has already read (ignoring case and spacing) is answered instantly from a cache, which is cleared whenever a new correction is learned.
+
+**The quality slider gates it.** At `shitty` and `low` the model isn't loaded at all; at `good` and `best` it is.
+
 ## Measured (dev PC, CPU only, Qwen2.5 1.5B Instruct Q4_K_M)
 
 Held-out descriptions, none of them in the prompt's worked examples (`cargo test -p gm_infer --release -- --ignored --nocapture`):

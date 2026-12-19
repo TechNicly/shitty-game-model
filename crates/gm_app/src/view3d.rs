@@ -407,7 +407,7 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
             Stroke::new(0.6_f32, p.outline),
         ));
     }
-    for f in &scene.content.faces {
+    for f in scene.chunks.iter().flat_map(|c| c.iter()) {
         let v = [f.v[0] - me, f.v[1] - me, f.v[2] - me, f.v[3] - me];
         let pts: &[DVec3] = if f.v[2] == f.v[3] { &v[..3] } else { &v };
         frame.face(pts, f.normal, f.color, edge);

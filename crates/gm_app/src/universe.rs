@@ -479,7 +479,7 @@ mod tests {
         let u = Universe::new();
         let w = u.world(u.root()).unwrap();
         assert_eq!(w.spec.recipe.kind, Kind::Blocks);
-        assert!(!w.content.faces.is_empty());
+        assert!(!w.content.chunk_faces(0, 0, 1).is_empty());
         assert!(w.laws.ground);
     }
 

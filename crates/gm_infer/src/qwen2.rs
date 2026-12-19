@@ -316,7 +316,6 @@ impl ModelWeights {
     ///
     /// Call this between independent conversations to free cached attention
     /// state without recreating the model.
-    #[allow(dead_code)]
     pub fn clear_kv_cache(&mut self) {
         for layer in self.layers.iter_mut() {
             layer.kv_cache = None;

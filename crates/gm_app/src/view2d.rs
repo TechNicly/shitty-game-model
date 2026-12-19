@@ -74,7 +74,8 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, zoom: f32) {
     }
 
     // The world's solid content, sliced at y = 0.
-    for shape in &scene.content.slice {
+    let half = (rect.width() / 2.0 / px) as f64 + 10.0;
+    for shape in &scene.content.slice(me[0] - half, me[0] + half) {
         match *shape {
             Shape2D::Quad(pts, color) => {
                 let screen: Vec<Pos2> = pts.iter().map(|p| to_screen(p[0], p[1])).collect();

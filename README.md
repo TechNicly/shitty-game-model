@@ -46,6 +46,15 @@ From the command line: `cargo run -p gm_app -- --example city --seed 9` or `--pr
 
 **Nest worlds.** On the left, `+` makes a world inside a world (same traits, new seed), paid for out of its parent's budget; `x` deletes it and everything inside.
 
+## It gets less shitty as you play
+
+Like a game that streams textures in while you play, but everything is computed on your PC from the world's recipe; nothing is downloaded.
+
+- **Worlds stream in.** Every world is endless. You can fly in the moment a world is made: the chunk you're in shows first, coarse, then sharpens; the view reaches further and detail spreads outwards while you play. The HUD shows it: `detail 38% · view 288 m · sharp within 96 m · refining`.
+- **Collision is exact from the first frame**, because it's computed straight from the recipe, not from the streamed visuals.
+- **The quality slider sets the ceiling** (`shitty`, `low`, `good`, `best`). Refinement works up to it and stops. `shitty` and `low` keep everything chunky and close and use the instant keyword reader (the language model isn't even loaded, which saves about 1 GB of memory); `good` and `best` refine further and let the local model read your descriptions. Each tier also has a face budget, so dense worlds like the block world stay smooth. From the command line: `--quality 0` to `--quality 3`.
+- **The model learns your way of describing things.** If the local model builds a world and you change a chip within two minutes, it saves that correction to `models\learned.tsv` on your PC and uses it as a worked example from then on. Descriptions it has already read come back instantly.
+
 ## The local model
 
 The describe box can be read by a small language model running on your own PC: no account, no API, nothing leaves the machine. Get it once:

@@ -1,19 +1,27 @@
-//! Procedural worlds from recipes.
+//! Procedural worlds from recipes, endless and streamed.
 //!
 //! A world's solid content is never stored: it's a [`Recipe`] (which generator, which seed)
-//! that regenerates exactly the same content anywhere. That's the plan's compression idea in
-//! its simplest form: a whole block world is eight bytes, and a visitor rebuilds it locally
-//! from the recipe instead of downloading it.
+//! that regenerates exactly the same content anywhere. Every generator is an endless,
+//! deterministic function of position, so:
 //!
-//! Generated [`Content`] is renderer-agnostic: it provides collision (as a
-//! [`gm_physics::Collider`]), a face list for 3D views, and a side-on slice for 2D views.
-//! Coordinates are metres from the origin with z up.
+//! - collision and heights are computed exactly, on demand, from the very first frame;
+//! - visuals are built in [`CHUNK`]-sized pieces at two levels of detail, on background threads,
+//!   nearest first (see [`stream`]), and get better the longer you stay;
+//! - multiplayer visitors receive the eight-byte recipe and rebuild everything locally.
+//!
+//! Coordinates are metres from the origin with z up. 2D worlds are the slice at y = 0.
 
 pub mod noise;
+pub mod stream;
 
 use glam::DVec3;
 use gm_physics::{Collider, Contact};
 use noise::{fbm, Rng};
+
+/// Side of one streamed chunk in metres.
+pub const CHUNK: f64 = 64.0;
+/// Detail levels: 0 is coarse and quick, 1 is full detail.
+pub const MAX_LOD: u8 = 1;
 
 /// Which generator builds a world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -21,7 +29,7 @@ pub enum Kind {
     /// Nothing but the laws.
     #[default]
     Empty,
-    /// Columns of blocks over rolling terrain.
+    /// Columns of blocks over rolling ground.
     Blocks,
     /// Smooth procedural hills and valleys.
     Hills,
@@ -56,10 +64,10 @@ impl Kind {
     pub fn hint(self) -> &'static str {
         match self {
             Kind::Empty => "an empty world: just the laws and some floating rocks",
-            Kind::Blocks => "stacked blocks over rolling ground you can land on and bump into",
-            Kind::Hills => "smooth hills and valleys made from noise",
-            Kind::Asteroids => "big floating rocks to weave between",
-            Kind::City => "streets and towers around a central plaza",
+            Kind::Blocks => "endless stacked blocks you can land on and bump into",
+            Kind::Hills => "endless smooth hills and valleys made from noise",
+            Kind::Asteroids => "an endless field of big floating rocks to weave between",
+            Kind::City => "endless streets and towers around a central plaza",
         }
     }
 
@@ -103,7 +111,7 @@ pub struct Recipe {
     pub seed: u32,
 }
 
-/// One face of the world mesh, for 3D views. Triangles repeat their last vertex.
+/// One face of a world mesh, for 3D views. Triangles repeat their last vertex.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Face {
     /// Corners in order, metres from the origin.
@@ -123,111 +131,35 @@ pub enum Shape2D {
     Circle([f64; 2], f64, [u8; 3]),
 }
 
-#[derive(Clone, Debug)]
-struct Heightfield {
-    origin: [f64; 2],
-    spacing: f64,
-    n: usize,
-    heights: Vec<f64>,
-}
-
-impl Heightfield {
-    fn at(&self, i: usize, j: usize) -> f64 {
-        self.heights[j * self.n + i]
-    }
-
-    fn point(&self, i: usize, j: usize) -> DVec3 {
-        DVec3::new(
-            self.origin[0] + i as f64 * self.spacing,
-            self.origin[1] + j as f64 * self.spacing,
-            self.at(i, j),
-        )
-    }
-
-    fn height(&self, x: f64, y: f64) -> Option<f64> {
-        let fx = (x - self.origin[0]) / self.spacing;
-        let fy = (y - self.origin[1]) / self.spacing;
-        let max = (self.n - 1) as f64;
-        if !(0.0..max).contains(&fx) || !(0.0..max).contains(&fy) {
-            return None;
-        }
-        let (i, j) = (fx as usize, fy as usize);
-        let (tx, ty) = (fx - i as f64, fy - j as f64);
-        let a = self.at(i, j) + (self.at(i + 1, j) - self.at(i, j)) * tx;
-        let b = self.at(i, j + 1) + (self.at(i + 1, j + 1) - self.at(i, j + 1)) * tx;
-        Some(a + (b - a) * ty)
-    }
-
-    fn normal(&self, x: f64, y: f64) -> DVec3 {
-        let e = self.spacing * 0.5;
-        let h = |dx: f64, dy: f64| self.height(x + dx, y + dy).unwrap_or(0.0);
-        DVec3::new(h(-e, 0.0) - h(e, 0.0), h(0.0, -e) - h(0.0, e), 2.0 * e).normalize()
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Columns {
-    origin: [f64; 2],
-    cell: f64,
-    block: f64,
-    n: usize,
-    heights: Vec<u8>,
-}
-
-impl Columns {
-    fn h(&self, i: isize, j: isize) -> u8 {
-        if i < 0 || j < 0 || i >= self.n as isize || j >= self.n as isize {
-            0
-        } else {
-            self.heights[j as usize * self.n + i as usize]
-        }
-    }
-
-    fn top(&self, i: isize, j: isize) -> f64 {
-        self.h(i, j) as f64 * self.block
-    }
-
-    fn bounds(&self, i: isize, j: isize) -> (DVec3, DVec3) {
-        let x = self.origin[0] + i as f64 * self.cell;
-        let y = self.origin[1] + j as f64 * self.cell;
-        (
-            DVec3::new(x, y, 0.0),
-            DVec3::new(x + self.cell, y + self.cell, self.top(i, j)),
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Building {
     min: DVec3,
     max: DVec3,
     shade: u8,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Rock {
     center: DVec3,
     radius: f64,
 }
 
-/// A generated world's solid content.
+const BLOCK: f64 = 4.0;
+const LOT: f64 = 36.0;
+const ROCK_CELL: f64 = 160.0;
+const ROCK_LAYERS: std::ops::RangeInclusive<i64> = -2..=1;
+const HILL_MAX: f64 = 100.0;
+
+/// A world's content: an endless, deterministic function of its recipe.
 #[derive(Clone, Debug)]
 pub struct Content {
     /// The recipe this came from.
     pub recipe: Recipe,
     /// Where a ship should appear.
     pub spawn: DVec3,
-    /// Mesh for 3D views.
-    pub faces: Vec<Face>,
-    /// Side-on slice at y = 0 for 2D views.
-    pub slice: Vec<Shape2D>,
-    terrain: Option<Heightfield>,
-    columns: Option<Columns>,
-    buildings: Vec<Building>,
-    rocks: Vec<Rock>,
 }
 
-/// Pushes a sphere out of a box. Returns the new centre and the surface normal.
+/// Pushes a sphere out of a box standing on the ground. Returns the new centre and normal.
 fn push_box(p: DVec3, r: f64, min: DVec3, max: DVec3) -> Option<(DVec3, DVec3)> {
     let c = p.clamp(min, max);
     let d = p - c;
@@ -239,9 +171,294 @@ fn push_box(p: DVec3, r: f64, min: DVec3, max: DVec3) -> Option<(DVec3, DVec3)> 
         let n = d / dist;
         return Some((c + n * r, n));
     }
-    // Centre inside: everything here stands on the ground, so climb out of the top. That
-    // never pushes anything underground or ping-pongs between neighbouring blocks.
+    // Centre inside: climb out of the top. That never pushes anything underground or
+    // ping-pongs between neighbouring blocks.
     Some((DVec3::new(p.x, p.y, max.z + r), DVec3::Z))
+}
+
+fn lot_stream(i: i64, j: i64) -> u64 {
+    (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+}
+
+impl Content {
+    fn seed(&self) -> u32 {
+        self.recipe.seed
+    }
+
+    /// Height of the block column with index (i, j), in blocks.
+    fn column(&self, i: i64, j: i64) -> u8 {
+        let x = (i as f64 + 0.5) * BLOCK;
+        let y = (j as f64 + 0.5) * BLOCK;
+        if x.hypot(y) < 10.0 {
+            return 2; // a flat landing pad at the origin
+        }
+        let v = fbm(self.seed(), x * 0.018, y * 0.018, 4);
+        (1 + ((v - 0.25).max(0.0) * 18.0) as u8).min(14)
+    }
+
+    fn column_bounds(&self, i: i64, j: i64) -> (DVec3, DVec3) {
+        let (x, y) = (i as f64 * BLOCK, j as f64 * BLOCK);
+        (
+            DVec3::new(x, y, 0.0),
+            DVec3::new(x + BLOCK, y + BLOCK, self.column(i, j) as f64 * BLOCK),
+        )
+    }
+
+    /// Hill height at (x, y).
+    fn hill(&self, x: f64, y: f64) -> f64 {
+        let s = self.seed();
+        let base = fbm(s, x * 0.004, y * 0.004, 5);
+        let ridge = 1.0 - (fbm(s ^ 0xA5A5, x * 0.008, y * 0.008, 3) * 2.0 - 1.0).abs();
+        let mut h = (base * 0.75 + ridge * 0.25 - 0.3).max(0.0) * 140.0;
+        let d = x.hypot(y);
+        if d < 60.0 {
+            h *= d / 60.0; // start in a valley
+        }
+        h
+    }
+
+    fn hill_normal(&self, x: f64, y: f64) -> DVec3 {
+        let e = 2.0;
+        DVec3::new(
+            self.hill(x - e, y) - self.hill(x + e, y),
+            self.hill(x, y - e) - self.hill(x, y + e),
+            2.0 * e,
+        )
+        .normalize()
+    }
+
+    /// The building on lot (i, j), if there is one.
+    fn building(&self, i: i64, j: i64) -> Option<Building> {
+        let cx = (i as f64 + 0.5) * LOT;
+        let cy = (j as f64 + 0.5) * LOT;
+        if cx.hypot(cy) < 45.0 {
+            return None; // central plaza
+        }
+        let mut rng = Rng::new(self.seed(), lot_stream(i, j));
+        if rng.unit() < 0.08 {
+            return None; // a small park
+        }
+        let w = rng.range(14.0, 26.0);
+        let d = rng.range(14.0, 26.0);
+        let tall = fbm(self.seed(), cx * 0.01, cy * 0.01, 3);
+        let h = 8.0 + tall.powi(2) * 150.0 * rng.range(0.6, 1.0);
+        Some(Building {
+            min: DVec3::new(cx - w / 2.0, cy - d / 2.0, 0.0),
+            max: DVec3::new(cx + w / 2.0, cy + d / 2.0, h),
+            shade: (rng.unit() * 60.0) as u8,
+        })
+    }
+
+    /// The rocks whose centres fall in 3D cell (i, j, k).
+    fn rocks_in(&self, i: i64, j: i64, k: i64) -> Vec<Rock> {
+        if !ROCK_LAYERS.contains(&k) {
+            return Vec::new();
+        }
+        let mut rng = Rng::new(
+            self.seed(),
+            lot_stream(i, j) ^ (k as u64).wrapping_mul(0x5851_F42D),
+        );
+        let count = (rng.unit() * 3.2) as usize;
+        let origin = DVec3::new(i as f64, j as f64, k as f64) * ROCK_CELL;
+        (0..count)
+            .filter_map(|_| {
+                let center = origin + DVec3::new(rng.unit(), rng.unit(), rng.unit()) * ROCK_CELL;
+                let radius = 3.0 + rng.unit().powi(3) * 30.0;
+                (center.length() >= 40.0 + radius).then_some(Rock { center, radius })
+            })
+            .collect()
+    }
+
+    fn cell(v: f64, size: f64) -> i64 {
+        (v / size).floor() as i64
+    }
+
+    /// Height of the highest solid surface under (x, y), if any.
+    pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
+        match self.recipe.kind {
+            Kind::Empty | Kind::Asteroids => None,
+            Kind::Hills => Some(self.hill(x, y)),
+            Kind::Blocks => {
+                let (i, j) = (Self::cell(x, BLOCK), Self::cell(y, BLOCK));
+                Some(self.column(i, j) as f64 * BLOCK)
+            }
+            Kind::City => {
+                let (i, j) = (Self::cell(x, LOT), Self::cell(y, LOT));
+                let b = self.building(i, j)?;
+                ((b.min.x..=b.max.x).contains(&x) && (b.min.y..=b.max.y).contains(&y))
+                    .then_some(b.max.z)
+            }
+        }
+    }
+
+    /// A short description, such as "block world · seed 7".
+    pub fn describe(&self) -> String {
+        if self.recipe.kind == Kind::Empty {
+            "empty".to_string()
+        } else {
+            format!("{} · seed {}", self.recipe.kind.label(), self.recipe.seed)
+        }
+    }
+
+    /// The mesh for chunk (cx, cy) at a level of detail (0 coarse, 1 full).
+    pub fn chunk_faces(&self, cx: i32, cy: i32, lod: u8) -> Vec<Face> {
+        let x0 = cx as f64 * CHUNK;
+        let y0 = cy as f64 * CHUNK;
+        let mut faces = Vec::new();
+        match self.recipe.kind {
+            Kind::Empty => {}
+            Kind::Hills => {
+                let step = if lod >= 1 { 8.0 } else { 32.0 };
+                let n = (CHUNK / step) as i32;
+                let p = |i: i32, j: i32| {
+                    let (x, y) = (x0 + i as f64 * step, y0 + j as f64 * step);
+                    DVec3::new(x, y, self.hill(x, y))
+                };
+                for j in 0..n {
+                    for i in 0..n {
+                        let v = [p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)];
+                        let avg = v.iter().map(|q| q.z).sum::<f64>() / 4.0;
+                        faces.push(quad(v, ground_color(avg, HILL_MAX)));
+                    }
+                }
+            }
+            Kind::Blocks => {
+                // Full detail: every 4 m column. Coarse: 16 m columns at the tallest height.
+                let group: i64 = if lod >= 1 { 1 } else { 4 };
+                let size = BLOCK * group as f64;
+                let base_i = Self::cell(x0, BLOCK);
+                let base_j = Self::cell(y0, BLOCK);
+                let n = (CHUNK / size) as i64;
+                let top = |gi: i64, gj: i64| -> u8 {
+                    let mut h = 0;
+                    for dj in 0..group {
+                        for di in 0..group {
+                            h = h.max(self.column(gi * group + di, gj * group + dj));
+                        }
+                    }
+                    h
+                };
+                let (gi0, gj0) = (base_i / group, base_j / group);
+                for gj in gj0..gj0 + n {
+                    for gi in gi0..gi0 + n {
+                        let h = top(gi, gj);
+                        column_faces(
+                            &mut faces,
+                            gi as f64 * size,
+                            gj as f64 * size,
+                            size,
+                            h,
+                            [
+                                top(gi, gj - 1),
+                                top(gi + 1, gj),
+                                top(gi, gj + 1),
+                                top(gi - 1, gj),
+                            ],
+                        );
+                    }
+                }
+            }
+            Kind::City => {
+                for j in Self::cell(y0, LOT)..=Self::cell(y0 + CHUNK, LOT) {
+                    for i in Self::cell(x0, LOT)..=Self::cell(x0 + CHUNK, LOT) {
+                        let center = ((i as f64 + 0.5) * LOT, (j as f64 + 0.5) * LOT);
+                        let mine = (x0..x0 + CHUNK).contains(&center.0)
+                            && (y0..y0 + CHUNK).contains(&center.1);
+                        if let (true, Some(b)) = (mine, self.building(i, j)) {
+                            building_faces(&mut faces, &b);
+                        }
+                    }
+                }
+            }
+            Kind::Asteroids => {
+                for k in ROCK_LAYERS {
+                    for j in Self::cell(y0, ROCK_CELL)..=Self::cell(y0 + CHUNK, ROCK_CELL) {
+                        for i in Self::cell(x0, ROCK_CELL)..=Self::cell(x0 + CHUNK, ROCK_CELL) {
+                            for r in self.rocks_in(i, j, k) {
+                                if (x0..x0 + CHUNK).contains(&r.center.x)
+                                    && (y0..y0 + CHUNK).contains(&r.center.y)
+                                {
+                                    rock_faces(&mut faces, &r, lod);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        faces
+    }
+
+    /// The side-on slice at y = 0 between x0 and x1, for 2D views.
+    pub fn slice(&self, x0: f64, x1: f64) -> Vec<Shape2D> {
+        let mut s = Vec::new();
+        let bottom = -60.0;
+        match self.recipe.kind {
+            Kind::Empty => {}
+            Kind::Hills => {
+                let step = 4.0;
+                let mut x = (x0 / step).floor() * step;
+                while x < x1 {
+                    let (h0, h1) = (self.hill(x, 0.0), self.hill(x + step, 0.0));
+                    s.push(Shape2D::Quad(
+                        [[x, h0], [x + step, h1], [x + step, bottom], [x, bottom]],
+                        ground_color((h0 + h1) / 2.0, HILL_MAX),
+                    ));
+                    x += step;
+                }
+            }
+            Kind::Blocks => {
+                for i in Self::cell(x0, BLOCK)..=Self::cell(x1, BLOCK) {
+                    let h = self.column(i, 0);
+                    let (min, max) = self.column_bounds(i, 0);
+                    let color = if h >= 8 { STONE } else { GRASS };
+                    s.push(Shape2D::Quad(
+                        [
+                            [min.x, max.z],
+                            [max.x, max.z],
+                            [max.x, bottom],
+                            [min.x, bottom],
+                        ],
+                        color,
+                    ));
+                }
+            }
+            Kind::City => {
+                for j in [-1, 0] {
+                    for i in Self::cell(x0, LOT)..=Self::cell(x1, LOT) {
+                        if let Some(b) = self.building(i, j) {
+                            if b.min.y <= 0.0 && b.max.y >= 0.0 {
+                                s.push(Shape2D::Quad(
+                                    [
+                                        [b.min.x, b.max.z],
+                                        [b.max.x, b.max.z],
+                                        [b.max.x, 0.0],
+                                        [b.min.x, 0.0],
+                                    ],
+                                    building_color(&b),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::Asteroids => {
+                for k in ROCK_LAYERS {
+                    for j in [-1, 0] {
+                        for i in Self::cell(x0, ROCK_CELL)..=Self::cell(x1, ROCK_CELL) {
+                            for r in self.rocks_in(i, j, k) {
+                                if r.center.y.abs() < r.radius {
+                                    let rr = (r.radius * r.radius - r.center.y * r.center.y).sqrt();
+                                    s.push(Shape2D::Circle([r.center.x, r.center.z], rr, ROCK));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s
+    }
 }
 
 impl Collider for Content {
@@ -251,54 +468,69 @@ impl Collider for Content {
         }
         let mut p = p0;
         let mut normal = None;
-        // A few passes settle corners where two shapes meet.
         for _ in 0..3 {
             let mut moved = false;
-            if let Some(t) = &self.terrain {
-                if let Some(h) = t.height(p.x, p.y) {
+            match self.recipe.kind {
+                Kind::Empty => {}
+                Kind::Hills => {
+                    let h = self.hill(p.x, p.y);
                     if p.z - r < h {
                         p.z = h + r;
-                        normal = Some(t.normal(p.x, p.y));
+                        normal = Some(self.hill_normal(p.x, p.y));
                         moved = true;
                     }
                 }
-            }
-            if let Some(c) = &self.columns {
-                let lo = |v: f64, o: f64| ((v - r - o) / c.cell).floor() as isize;
-                let hi = |v: f64, o: f64| ((v + r - o) / c.cell).floor() as isize;
-                for j in lo(p.y, c.origin[1])..=hi(p.y, c.origin[1]) {
-                    for i in lo(p.x, c.origin[0])..=hi(p.x, c.origin[0]) {
-                        if c.h(i, j) == 0 {
-                            continue;
-                        }
-                        let (min, max) = c.bounds(i, j);
-                        if let Some((np, n)) = push_box(p, r, min, max) {
-                            p = np;
-                            normal = Some(n);
-                            moved = true;
+                Kind::Blocks => {
+                    for j in Self::cell(p.y - r, BLOCK)..=Self::cell(p.y + r, BLOCK) {
+                        for i in Self::cell(p.x - r, BLOCK)..=Self::cell(p.x + r, BLOCK) {
+                            let (min, max) = self.column_bounds(i, j);
+                            if let Some((np, n)) = push_box(p, r, min, max) {
+                                p = np;
+                                normal = Some(n);
+                                moved = true;
+                            }
                         }
                     }
                 }
-            }
-            for b in &self.buildings {
-                if let Some((np, n)) = push_box(p, r, b.min, b.max) {
-                    p = np;
-                    normal = Some(n);
-                    moved = true;
+                Kind::City => {
+                    for j in Self::cell(p.y, LOT) - 1..=Self::cell(p.y, LOT) + 1 {
+                        for i in Self::cell(p.x, LOT) - 1..=Self::cell(p.x, LOT) + 1 {
+                            if let Some(b) = self.building(i, j) {
+                                if let Some((np, n)) = push_box(p, r, b.min, b.max) {
+                                    p = np;
+                                    normal = Some(n);
+                                    moved = true;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            for rock in &self.rocks {
-                let d = p - rock.center;
-                let reach = rock.radius + r;
-                if d.length_squared() < reach * reach {
-                    let n = if d.length() > 1e-9 {
-                        d.normalize()
-                    } else {
-                        DVec3::Z
-                    };
-                    p = rock.center + n * reach;
-                    normal = Some(n);
-                    moved = true;
+                Kind::Asteroids => {
+                    let (ci, cj, ck) = (
+                        Self::cell(p.x, ROCK_CELL),
+                        Self::cell(p.y, ROCK_CELL),
+                        Self::cell(p.z, ROCK_CELL),
+                    );
+                    for k in ck - 1..=ck + 1 {
+                        for j in cj - 1..=cj + 1 {
+                            for i in ci - 1..=ci + 1 {
+                                for rock in self.rocks_in(i, j, k) {
+                                    let d = p - rock.center;
+                                    let reach = rock.radius + r;
+                                    if d.length_squared() < reach * reach {
+                                        let n = if d.length() > 1e-9 {
+                                            d.normalize()
+                                        } else {
+                                            DVec3::Z
+                                        };
+                                        p = rock.center + n * reach;
+                                        normal = Some(n);
+                                        moved = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if !moved {
@@ -312,39 +544,15 @@ impl Collider for Content {
     }
 }
 
-impl Content {
-    /// Height of the highest solid surface under (x, y), if any.
-    pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
-        let mut best: Option<f64> = None;
-        let mut take = |h: f64| best = Some(best.map_or(h, |b: f64| b.max(h)));
-        if let Some(t) = &self.terrain {
-            if let Some(h) = t.height(x, y) {
-                take(h);
-            }
-        }
-        if let Some(c) = &self.columns {
-            let i = ((x - c.origin[0]) / c.cell).floor() as isize;
-            let j = ((y - c.origin[1]) / c.cell).floor() as isize;
-            if c.h(i, j) > 0 {
-                take(c.top(i, j));
-            }
-        }
-        for b in &self.buildings {
-            if (b.min.x..=b.max.x).contains(&x) && (b.min.y..=b.max.y).contains(&y) {
-                take(b.max.z);
-            }
-        }
-        best
-    }
-
-    /// A short description, such as "block world · seed 7".
-    pub fn describe(&self) -> String {
-        if self.recipe.kind == Kind::Empty {
-            "empty".to_string()
-        } else {
-            format!("{} · seed {}", self.recipe.kind.label(), self.recipe.seed)
-        }
-    }
+/// Builds a world's content. Same recipe, same world, on every machine. Cheap: the content is
+/// computed lazily wherever it's needed.
+pub fn generate(recipe: Recipe) -> Content {
+    let mut c = Content {
+        recipe,
+        spawn: DVec3::ZERO,
+    };
+    c.spawn = DVec3::new(0.0, 0.0, c.height_at(0.0, 0.0).unwrap_or(0.0) + 6.0);
+    c
 }
 
 fn shade(c: [u8; 3], f: f64) -> [u8; 3] {
@@ -364,6 +572,7 @@ const GRASS: [u8; 3] = [86, 150, 70];
 const DIRT: [u8; 3] = [125, 90, 58];
 const STONE: [u8; 3] = [128, 124, 118];
 const SNOW: [u8; 3] = [232, 236, 240];
+const ROCK: [u8; 3] = [118, 104, 92];
 
 fn ground_color(h: f64, max: f64) -> [u8; 3] {
     let t = h / max.max(1.0);
@@ -376,334 +585,126 @@ fn ground_color(h: f64, max: f64) -> [u8; 3] {
     }
 }
 
-/// Builds the content for a recipe. Same recipe, same content, on every machine.
-pub fn generate(recipe: Recipe) -> Content {
-    let mut c = Content {
-        recipe,
-        spawn: DVec3::new(0.0, 0.0, 6.0),
-        faces: Vec::new(),
-        slice: Vec::new(),
-        terrain: None,
-        columns: None,
-        buildings: Vec::new(),
-        rocks: Vec::new(),
-    };
-    let seed = recipe.seed;
-    match recipe.kind {
-        Kind::Empty => {}
-        Kind::Blocks => {
-            let (n, cell, block) = (48usize, 4.0, 4.0);
-            let origin = [-(n as f64) * cell / 2.0, -(n as f64) * cell / 2.0];
-            let mut heights = vec![0u8; n * n];
-            for j in 0..n {
-                for i in 0..n {
-                    let x = origin[0] + (i as f64 + 0.5) * cell;
-                    let y = origin[1] + (j as f64 + 0.5) * cell;
-                    let v = fbm(seed, x * 0.018, y * 0.018, 4);
-                    let mut h = 1 + ((v - 0.25).max(0.0) * 18.0) as u8;
-                    // A flat landing pad around the origin.
-                    if x.hypot(y) < 10.0 {
-                        h = 2;
-                    }
-                    heights[j * n + i] = h.min(14);
-                }
-            }
-            c.columns = Some(Columns {
-                origin,
-                cell,
-                block,
-                n,
-                heights,
-            });
-        }
-        Kind::Hills => {
-            let (n, spacing) = (97usize, 8.0);
-            let origin = [
-                -(n as f64 - 1.0) * spacing / 2.0,
-                -(n as f64 - 1.0) * spacing / 2.0,
-            ];
-            let mut heights = Vec::with_capacity(n * n);
-            for j in 0..n {
-                for i in 0..n {
-                    let x = origin[0] + i as f64 * spacing;
-                    let y = origin[1] + j as f64 * spacing;
-                    let base = fbm(seed, x * 0.004, y * 0.004, 5);
-                    let ridge =
-                        1.0 - (fbm(seed ^ 0xA5A5, x * 0.008, y * 0.008, 3) * 2.0 - 1.0).abs();
-                    let mut h = (base * 0.75 + ridge * 0.25 - 0.3).max(0.0) * 140.0;
-                    // Ease the land down near the origin so ships start in a valley.
-                    let d = x.hypot(y);
-                    if d < 60.0 {
-                        h *= d / 60.0;
-                    }
-                    heights.push(h);
-                }
-            }
-            c.terrain = Some(Heightfield {
-                origin,
-                spacing,
-                n,
-                heights,
-            });
-        }
-        Kind::Asteroids => {
-            let mut rng = Rng::new(seed, 3);
-            while c.rocks.len() < 90 {
-                let center = DVec3::new(
-                    rng.range(-700.0, 700.0),
-                    rng.range(-700.0, 700.0),
-                    rng.range(-250.0, 250.0),
-                );
-                let radius = 3.0 + rng.unit().powi(3) * 30.0;
-                if center.length() < 40.0 + radius {
-                    continue;
-                }
-                c.rocks.push(Rock { center, radius });
-            }
-        }
-        Kind::City => {
-            let mut rng = Rng::new(seed, 4);
-            let (lots, spacing) = (12i32, 36.0);
-            for gj in -lots / 2..lots / 2 {
-                for gi in -lots / 2..lots / 2 {
-                    let cx = (gi as f64 + 0.5) * spacing;
-                    let cy = (gj as f64 + 0.5) * spacing;
-                    if cx.hypot(cy) < 45.0 {
-                        continue; // central plaza
-                    }
-                    let w = rng.range(14.0, 26.0);
-                    let d = rng.range(14.0, 26.0);
-                    let tall = fbm(seed, cx * 0.01, cy * 0.01, 3);
-                    let h = 8.0 + tall.powi(2) * 150.0 * rng.range(0.6, 1.0);
-                    c.buildings.push(Building {
-                        min: DVec3::new(cx - w / 2.0, cy - d / 2.0, 0.0),
-                        max: DVec3::new(cx + w / 2.0, cy + d / 2.0, h),
-                        shade: (rng.unit() * 60.0) as u8,
-                    });
-                }
-            }
-        }
-    }
-    c.spawn.z = c.height_at(0.0, 0.0).unwrap_or(0.0) + 6.0;
-    build_faces(&mut c);
-    build_slice(&mut c);
-    c
+fn building_color(b: &Building) -> [u8; 3] {
+    [120 + b.shade, 124 + b.shade, 132 + b.shade]
 }
 
-fn build_faces(c: &mut Content) {
-    let mut faces = Vec::new();
-    if let Some(t) = &c.terrain {
-        let max = t.heights.iter().cloned().fold(1.0, f64::max);
-        let stride = 2;
-        let mut j = 0;
-        while j + stride < t.n {
-            let mut i = 0;
-            while i + stride < t.n {
-                let v = [
-                    t.point(i, j),
-                    t.point(i + stride, j),
-                    t.point(i + stride, j + stride),
-                    t.point(i, j + stride),
-                ];
-                let avg = v.iter().map(|p| p.z).sum::<f64>() / 4.0;
-                faces.push(quad(v, ground_color(avg, max)));
-                i += stride;
-            }
-            j += stride;
-        }
+/// A column of `h` blocks at (x, y) of width `size`, with sides only where neighbours
+/// (south, east, north, west) are lower.
+fn column_faces(faces: &mut Vec<Face>, x: f64, y: f64, size: f64, h: u8, nb: [u8; 4]) {
+    if h == 0 {
+        return;
     }
-    if let Some(col) = &c.columns {
-        let n = col.n as isize;
-        for j in 0..n {
-            for i in 0..n {
-                let h = col.h(i, j);
-                if h == 0 {
-                    continue;
-                }
-                let (min, max) = col.bounds(i, j);
-                let top_color = if h >= 11 {
-                    SNOW
-                } else if h >= 8 {
-                    STONE
-                } else {
-                    GRASS
-                };
-                let z = max.z;
-                faces.push(quad(
-                    [
-                        DVec3::new(min.x, min.y, z),
-                        DVec3::new(max.x, min.y, z),
-                        DVec3::new(max.x, max.y, z),
-                        DVec3::new(min.x, max.y, z),
-                    ],
-                    shade(top_color, 0.92 + (h % 2) as f64 * 0.08),
-                ));
-                let side_color = if h >= 8 { STONE } else { DIRT };
-                // Sides only where the neighbour is lower: one quad per exposed span.
-                let sides = [
-                    (
-                        i,
-                        j - 1,
-                        [DVec3::new(min.x, min.y, 0.0), DVec3::new(max.x, min.y, 0.0)],
-                    ),
-                    (
-                        i + 1,
-                        j,
-                        [DVec3::new(max.x, min.y, 0.0), DVec3::new(max.x, max.y, 0.0)],
-                    ),
-                    (
-                        i,
-                        j + 1,
-                        [DVec3::new(max.x, max.y, 0.0), DVec3::new(min.x, max.y, 0.0)],
-                    ),
-                    (
-                        i - 1,
-                        j,
-                        [DVec3::new(min.x, max.y, 0.0), DVec3::new(min.x, min.y, 0.0)],
-                    ),
-                ];
-                for (ni, nj, [a, b]) in sides {
-                    let low = col.top(ni, nj);
-                    if low >= z {
-                        continue;
-                    }
-                    faces.push(quad(
-                        [
-                            DVec3::new(a.x, a.y, low),
-                            DVec3::new(b.x, b.y, low),
-                            DVec3::new(b.x, b.y, z),
-                            DVec3::new(a.x, a.y, z),
-                        ],
-                        side_color,
-                    ));
-                }
-            }
-        }
-    }
-    for b in &c.buildings {
-        let base = [120 + b.shade, 124 + b.shade, 132 + b.shade];
-        let (lo, hi) = (b.min, b.max);
-        let corners = [
-            DVec3::new(lo.x, lo.y, 0.0),
-            DVec3::new(hi.x, lo.y, 0.0),
-            DVec3::new(hi.x, hi.y, 0.0),
-            DVec3::new(lo.x, hi.y, 0.0),
-        ];
-        for k in 0..4 {
-            let a = corners[k];
-            let bb = corners[(k + 1) % 4];
-            faces.push(quad(
-                [
-                    a,
-                    bb,
-                    DVec3::new(bb.x, bb.y, hi.z),
-                    DVec3::new(a.x, a.y, hi.z),
-                ],
-                base,
-            ));
+    let z = h as f64 * BLOCK;
+    let (x1, y1) = (x + size, y + size);
+    let top_color = if h >= 11 {
+        SNOW
+    } else if h >= 8 {
+        STONE
+    } else {
+        GRASS
+    };
+    faces.push(quad(
+        [
+            DVec3::new(x, y, z),
+            DVec3::new(x1, y, z),
+            DVec3::new(x1, y1, z),
+            DVec3::new(x, y1, z),
+        ],
+        shade(top_color, 0.92 + (h % 2) as f64 * 0.08),
+    ));
+    let side = if h >= 8 { STONE } else { DIRT };
+    let edges = [
+        ((x, y), (x1, y)),
+        ((x1, y), (x1, y1)),
+        ((x1, y1), (x, y1)),
+        ((x, y1), (x, y)),
+    ];
+    for (k, ((ax, ay), (bx, by))) in edges.into_iter().enumerate() {
+        let low = nb[k] as f64 * BLOCK;
+        if low >= z {
+            continue;
         }
         faces.push(quad(
             [
-                DVec3::new(lo.x, lo.y, hi.z),
-                DVec3::new(hi.x, lo.y, hi.z),
-                DVec3::new(hi.x, hi.y, hi.z),
-                DVec3::new(lo.x, hi.y, hi.z),
+                DVec3::new(ax, ay, low),
+                DVec3::new(bx, by, low),
+                DVec3::new(bx, by, z),
+                DVec3::new(ax, ay, z),
             ],
-            shade(base, 0.8),
+            side,
         ));
     }
-    for r in &c.rocks {
-        let p = |d: DVec3| r.center + d * r.radius;
-        let (px, nx, py, ny, pz, nz) = (
-            p(DVec3::X),
-            p(DVec3::NEG_X),
-            p(DVec3::Y),
-            p(DVec3::NEG_Y),
-            p(DVec3::Z),
-            p(DVec3::NEG_Z),
-        );
-        let color = [118, 104, 92];
-        for (a, b, top) in [
-            (px, py, pz),
-            (py, nx, pz),
-            (nx, ny, pz),
-            (ny, px, pz),
-            (py, px, nz),
-            (nx, py, nz),
-            (ny, nx, nz),
-            (px, ny, nz),
-        ] {
-            faces.push(quad([a, b, top, top], color));
-        }
-    }
-    c.faces = faces;
 }
 
-fn build_slice(c: &mut Content) {
-    let mut s = Vec::new();
-    let bottom = -60.0;
-    if let Some(t) = &c.terrain {
-        let x0 = t.origin[0];
-        let x1 = x0 + (t.n - 1) as f64 * t.spacing;
-        let max = t.heights.iter().cloned().fold(1.0, f64::max);
-        let step = t.spacing;
-        let mut x = x0;
-        while x + step < x1 {
-            let (h0, h1) = (
-                t.height(x, 0.0).unwrap_or(0.0),
-                t.height(x + step, 0.0).unwrap_or(0.0),
+fn building_faces(faces: &mut Vec<Face>, b: &Building) {
+    let base = building_color(b);
+    let (lo, hi) = (b.min, b.max);
+    let c = [
+        DVec3::new(lo.x, lo.y, 0.0),
+        DVec3::new(hi.x, lo.y, 0.0),
+        DVec3::new(hi.x, hi.y, 0.0),
+        DVec3::new(lo.x, hi.y, 0.0),
+    ];
+    for k in 0..4 {
+        let (a, bb) = (c[k], c[(k + 1) % 4]);
+        faces.push(quad(
+            [
+                a,
+                bb,
+                DVec3::new(bb.x, bb.y, hi.z),
+                DVec3::new(a.x, a.y, hi.z),
+            ],
+            base,
+        ));
+    }
+    faces.push(quad(
+        [
+            DVec3::new(lo.x, lo.y, hi.z),
+            DVec3::new(hi.x, lo.y, hi.z),
+            DVec3::new(hi.x, hi.y, hi.z),
+            DVec3::new(lo.x, hi.y, hi.z),
+        ],
+        shade(base, 0.8),
+    ));
+}
+
+/// A rock: an octahedron when coarse, a bumpy subdivided one at full detail.
+fn rock_faces(faces: &mut Vec<Face>, r: &Rock, lod: u8) {
+    let axes = [DVec3::X, DVec3::Y, DVec3::NEG_X, DVec3::NEG_Y];
+    let mut tris: Vec<[DVec3; 3]> = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (axes[k], axes[(k + 1) % 4]);
+        tris.push([a, b, DVec3::Z]);
+        tris.push([b, a, DVec3::NEG_Z]);
+    }
+    if lod >= 1 {
+        let mut finer = Vec::with_capacity(tris.len() * 4);
+        for [a, b, c] in tris {
+            let (ab, bc, ca) = (
+                (a + b).normalize(),
+                (b + c).normalize(),
+                (c + a).normalize(),
             );
-            s.push(Shape2D::Quad(
-                [[x, h0], [x + step, h1], [x + step, bottom], [x, bottom]],
-                ground_color((h0 + h1) / 2.0, max),
-            ));
-            x += step;
+            finer.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
         }
+        tris = finer;
     }
-    if let Some(col) = &c.columns {
-        let j = ((0.0 - col.origin[1]) / col.cell).floor() as isize;
-        for i in 0..col.n as isize {
-            let h = col.h(i, j);
-            if h == 0 {
-                continue;
-            }
-            let (min, max) = col.bounds(i, j);
-            let color = if h >= 8 { STONE } else { GRASS };
-            s.push(Shape2D::Quad(
-                [
-                    [min.x, max.z],
-                    [max.x, max.z],
-                    [max.x, bottom],
-                    [min.x, bottom],
-                ],
-                color,
-            ));
-        }
+    // Bumps: a fixed function of direction, so the same rock looks the same every time.
+    let bump = |d: DVec3| {
+        let h = (d.x * 12.9898 + d.y * 78.233 + d.z * 37.719 + r.radius).sin() * 43_758.545;
+        0.85 + 0.3 * (h - h.floor())
+    };
+    for [a, b, c] in tris {
+        let s = |d: DVec3| r.center + d * r.radius * if lod >= 1 { bump(d) } else { 1.0 };
+        let (pa, pb, pc) = (s(a), s(b), s(c));
+        let normal = (pb - pa).cross(pc - pa).normalize_or_zero();
+        faces.push(Face {
+            v: [pa, pb, pc, pc],
+            normal,
+            color: ROCK,
+        });
     }
-    for b in &c.buildings {
-        if b.min.y <= 0.0 && b.max.y >= 0.0 {
-            s.push(Shape2D::Quad(
-                [
-                    [b.min.x, b.max.z],
-                    [b.max.x, b.max.z],
-                    [b.max.x, 0.0],
-                    [b.min.x, 0.0],
-                ],
-                [120 + b.shade, 124 + b.shade, 132 + b.shade],
-            ));
-        }
-    }
-    for r in &c.rocks {
-        if r.center.y.abs() < r.radius {
-            let rr = (r.radius * r.radius - r.center.y * r.center.y).sqrt();
-            s.push(Shape2D::Circle(
-                [r.center.x, r.center.z],
-                rr,
-                [118, 104, 92],
-            ));
-        }
-    }
-    c.slice = s;
 }
 
 #[cfg(test)]
@@ -721,9 +722,17 @@ mod tests {
     fn same_recipe_same_world() {
         for r in all_recipes() {
             let (a, b) = (generate(r), generate(r));
-            assert_eq!(a.faces, b.faces, "{r:?}");
-            assert_eq!(a.slice, b.slice, "{r:?}");
             assert_eq!(a.spawn, b.spawn);
+            for (cx, cy) in [(0, 0), (-3, 2), (40, -17)] {
+                for lod in 0..=MAX_LOD {
+                    assert_eq!(
+                        a.chunk_faces(cx, cy, lod),
+                        b.chunk_faces(cx, cy, lod),
+                        "{r:?}"
+                    );
+                }
+            }
+            assert_eq!(a.slice(-100.0, 100.0), b.slice(-100.0, 100.0));
         }
         let a = generate(Recipe {
             kind: Kind::Blocks,
@@ -733,21 +742,55 @@ mod tests {
             kind: Kind::Blocks,
             seed: 2,
         });
-        assert_ne!(a.faces, b.faces, "different seeds should differ");
+        assert_ne!(a.chunk_faces(3, 3, 1), b.chunk_faces(3, 3, 1));
     }
 
     #[test]
-    fn every_generator_makes_something_except_empty() {
-        for kind in Kind::ALL {
-            let c = generate(Recipe { kind, seed: 5 });
-            assert_eq!(c.faces.is_empty(), kind == Kind::Empty, "{kind:?}");
-            assert!(
-                c.faces.len() < 12_000,
-                "{kind:?} has {} faces",
-                c.faces.len()
-            );
-            assert!(c.spawn.is_finite());
+    fn worlds_are_endless() {
+        for kind in [Kind::Blocks, Kind::Hills, Kind::City, Kind::Asteroids] {
+            let c = generate(Recipe { kind, seed: 4 });
+            let far: usize = (0..20)
+                .map(|k| c.chunk_faces(1000 + k, -2000, 0).len())
+                .sum();
+            assert!(far > 0, "{kind:?} has nothing far away");
         }
+    }
+
+    #[test]
+    fn coarse_chunks_are_cheaper() {
+        for kind in [Kind::Blocks, Kind::Hills, Kind::Asteroids] {
+            let c = generate(Recipe { kind, seed: 6 });
+            let (coarse, fine): (usize, usize) = (0..9).fold((0, 0), |acc, k| {
+                (
+                    acc.0 + c.chunk_faces(k % 3, k / 3 + 2, 0).len(),
+                    acc.1 + c.chunk_faces(k % 3, k / 3 + 2, 1).len(),
+                )
+            });
+            assert!(coarse < fine, "{kind:?}: coarse {coarse} vs fine {fine}");
+        }
+    }
+
+    #[test]
+    fn hill_chunks_meet_without_gaps() {
+        let c = generate(Recipe {
+            kind: Kind::Hills,
+            seed: 3,
+        });
+        let left = c.chunk_faces(2, 2, 1);
+        let right = c.chunk_faces(3, 2, 1);
+        let edge = 3.0 * CHUNK;
+        let on_edge = |faces: &[Face]| -> Vec<(i64, i64)> {
+            let mut pts: Vec<(i64, i64)> = faces
+                .iter()
+                .flat_map(|f| f.v)
+                .filter(|v| (v.x - edge).abs() < 1e-9)
+                .map(|v| ((v.y * 1000.0) as i64, (v.z * 1000.0) as i64))
+                .collect();
+            pts.sort();
+            pts.dedup();
+            pts
+        };
+        assert_eq!(on_edge(&left), on_edge(&right));
     }
 
     #[test]
@@ -767,7 +810,6 @@ mod tests {
             kind: Kind::Blocks,
             seed: 1,
         });
-        // Deep inside the ground at the origin pad.
         let contact = c.resolve(DVec3::new(0.0, 0.0, 1.0), 2.0).unwrap();
         assert!(contact.position.z >= 8.0 + 2.0 - 1e-6, "{contact:?}");
         assert!(c.resolve(contact.position, 2.0).is_none());
@@ -776,10 +818,24 @@ mod tests {
             kind: Kind::City,
             seed: 1,
         });
-        let tower = city.buildings[0];
-        let inside = (tower.min + tower.max) / 2.0;
+        let b = (2..20)
+            .find_map(|i| city.building(i, 3))
+            .expect("some building");
+        let inside = (b.min + b.max) / 2.0;
         let out = city.resolve(inside, 2.0).unwrap();
         assert!(city.resolve(out.position, 1.9).is_none());
+    }
+
+    #[test]
+    fn collision_matches_far_away_too() {
+        let c = generate(Recipe {
+            kind: Kind::Hills,
+            seed: 3,
+        });
+        let (x, y) = (12_345.0, -6_789.0);
+        let h = c.height_at(x, y).unwrap();
+        let contact = c.resolve(DVec3::new(x, y, h - 1.0), 2.0).unwrap();
+        assert!((contact.position.z - (h + 2.0)).abs() < 0.5);
     }
 
     #[test]
@@ -796,9 +852,8 @@ mod tests {
             kind: Kind::Hills,
             seed: 3,
         });
-        assert!(!c.slice.is_empty());
+        assert!(!c.slice(0.0, 200.0).is_empty());
         let h = c.height_at(100.0, 0.0).unwrap();
-        // A sphere just below the surface at y = 0 is pushed up to it.
         let contact = c.resolve(DVec3::new(100.0, 0.0, h - 1.0), 2.0).unwrap();
         assert!(contact.position.z > h);
     }

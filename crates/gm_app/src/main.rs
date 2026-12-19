@@ -5,7 +5,10 @@
 //! rocks that obey the laws, and a ship to fly. Every world is paid for out of its parent's
 //! budget, 2D and 3D come from the same world, and multiplayer is hosts-only.
 //!
-//! Launch options: `--example <name>`, `--seed <n>`, `--prompt "<description>"`, plus the
+//! Worlds stream in around you and keep refining while you play, up to the quality ceiling.
+//!
+//! Launch options: `--example <name>`, `--seed <n>`, `--prompt "<description>"`,
+//! `--quality <0-3>`, plus the
 //! multiplayer options `--host`, `--host-local`, `--visit <address>`, `--name`, `--port`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -20,10 +23,13 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, Sense, Vec2};
 use gm_core::TickClock;
 use gm_laws::traits::{self, Group, TRAITS};
 use gm_laws::{Dimensions, GravityMode, PhysicsModel};
+use gm_math::WorldPos;
 use gm_model::{KeywordModel, WorldModel, WorldSpec, EXAMPLES};
 use gm_physics::{Body, Controls};
-use gm_worldgen::{Content, Kind};
+use gm_worldgen::stream::{Quality, Streamer, TIERS};
+use gm_worldgen::{Content, Face, Kind};
 use multiplayer::Multiplayer;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use universe::{Universe, WorldId};
 
@@ -39,6 +45,8 @@ pub struct Scene<'a> {
     pub others: &'a [ShipView],
     pub props: &'a [Body],
     pub content: &'a Content,
+    /// Streamed chunk meshes around the ship (3D).
+    pub chunks: &'a [Arc<Vec<Face>>],
     pub ground: bool,
 }
 
@@ -77,6 +85,15 @@ struct App {
     llm: llm::Llm,
     /// A description typed while the model was loading, to refine once it's ready.
     queued: Option<String>,
+    /// The description the model is reading right now.
+    asked: Option<String>,
+    /// The model's last reading: what was asked, what it built, and when. Changing chips soon
+    /// after counts as a correction the model learns from.
+    last_reading: Option<(String, WorldSpec, Instant)>,
+    /// Streams the visible world in around the ship and keeps refining it.
+    stream: Option<Streamer>,
+    /// Quality ceiling, 0 (shitty) to 3 (best).
+    quality: u8,
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -133,14 +150,22 @@ impl App {
             },
             model: Box::new(KeywordModel),
             prompt: EXAMPLES[0].prompt.to_string(),
-            llm: llm::Llm::start(),
+            llm: llm::Llm::off(),
             queued: None,
+            asked: None,
+            last_reading: None,
+            stream: None,
+            quality: 2,
             toast: Some((
                 "welcome! this is a block world. describe your own world in the panel on the right"
                     .into(),
                 Instant::now(),
             )),
         };
+        if let Some(q) = arg_value(args, "--quality").and_then(|s| s.parse::<u8>().ok()) {
+            app.quality = q.min(3);
+        }
+        app.llm.set_enabled(app.quality >= 2);
         // Repeatable starting points from the command line.
         if let Some(name) = arg_value(args, "--example") {
             let wanted = name.replace('-', " ").to_lowercase();
@@ -194,6 +219,7 @@ impl App {
     /// keyword model reads it right away.
     fn make_it(&mut self) {
         if self.llm.ready() && !self.prompt.trim().is_empty() && self.llm.submit(&self.prompt) {
+            self.asked = Some(self.prompt.clone());
             self.say("the local model is reading that...");
             return;
         }
@@ -219,6 +245,7 @@ impl App {
         if self.llm.ready() {
             if let Some(text) = self.queued.take() {
                 if self.llm.submit(&text) {
+                    self.asked = Some(text);
                     self.say("the local model is ready and is refining your last description...");
                 }
             }
@@ -237,9 +264,68 @@ impl App {
             return;
         }
         let spec = gm_model::apply(&w.spec, &design);
-        let note = design.notes.first().cloned().unwrap_or_default();
-        let msg = format!("{} · {note} · {:.1}s", spec.summary(), took.as_secs_f32());
+        let note = design.notes.join(" · ");
+        let when = if took.is_zero() {
+            String::new()
+        } else {
+            format!(" · {:.1}s", took.as_secs_f32())
+        };
+        let msg = format!("{} · {note}{when}", spec.summary());
         self.set_spec(spec, msg);
+        if let (Some(text), Some(w)) = (self.asked.take(), self.universe.world(self.selected)) {
+            self.last_reading = Some((text, w.spec.clone(), Instant::now()));
+        }
+    }
+
+    /// If the player changes chips soon after the model built a world, that's a correction:
+    /// the model learns that the description meant the corrected world.
+    fn maybe_learn(&mut self, before: &WorldSpec) {
+        let Some((text, built, when)) = self.last_reading.clone() else {
+            return;
+        };
+        if when.elapsed() > Duration::from_secs(120) || &built != before {
+            return;
+        }
+        let Some(w) = self.universe.world(self.selected) else {
+            return;
+        };
+        let now = w.spec.clone();
+        let mut words = vec![now.recipe.kind.label().to_string()];
+        words.extend(now.traits.iter().map(|t| t.to_string()));
+        let answer = words.join(", ");
+        if self.llm.learn(&text, &answer) {
+            self.say(format!("learned: next time \"{text}\" means {answer}"));
+            self.last_reading = Some((text, now, Instant::now()));
+        }
+    }
+
+    /// Keeps the streamed chunks around the ship up to date. 2D worlds draw their slice
+    /// directly, so they don't need it.
+    fn refresh_stream(&mut self) {
+        let (content, pos, three_d) = if let Some(r) = self.net.remote_view() {
+            (r.content.clone(), r.me.body.pos, r.snapshot.three_d)
+        } else if let Some(w) = self.universe.world(self.selected) {
+            (
+                w.content.clone(),
+                w.ship.pos,
+                w.laws.dimensions == Dimensions::Three,
+            )
+        } else {
+            return;
+        };
+        let q = Quality::tier(self.quality);
+        if self.stream.as_ref().map(|s| s.recipe()) != Some(content.recipe) {
+            self.stream = Some(Streamer::new(
+                (*content).clone(),
+                Streamer::default_workers(),
+                q,
+            ));
+        }
+        if let (Some(s), true) = (&mut self.stream, three_d) {
+            s.set_quality(q);
+            let o = pos.offset_from(&WorldPos::ORIGIN);
+            s.update(o[0], o[1]);
+        }
     }
 
     fn simulate(&mut self, ctx: &egui::Context) {
@@ -376,6 +462,33 @@ impl App {
         let current = world.spec.clone();
         let custom = world.custom;
         ui.label(RichText::new(current.summary()).strong());
+
+        // The quality ceiling: how good it may get. Refinement keeps working up to it.
+        let mut q = self.quality;
+        ui.horizontal(|ui| {
+            ui.label("quality");
+            ui.add(
+                egui::Slider::new(&mut q, 0..=3)
+                    .custom_formatter(|v, _| TIERS[v as usize].to_string())
+                    .custom_parser(|s| TIERS.iter().position(|t| *t == s).map(|i| i as f64)),
+            );
+        });
+        ui.small(match q {
+            0 => "chunky and close; the instant keyword reader handles descriptions",
+            1 => "see further, still chunky; keyword reader",
+            2 => {
+                "sharp nearby, refining further while you play; the local model reads descriptions"
+            }
+            _ => "sharpest and furthest; the local model reads descriptions",
+        });
+        if q != self.quality {
+            self.quality = q;
+            self.llm.set_enabled(q >= 2);
+            self.say(format!(
+                "quality: {} (the world refines up to this)",
+                TIERS[q as usize]
+            ));
+        }
         ui.add_space(6.0);
 
         // The describe box, with a live preview of what it will do.
@@ -627,6 +740,7 @@ impl App {
             self.make_it();
         } else if let Some((s, what)) = next {
             self.set_spec(s, what);
+            self.maybe_learn(&current);
         }
         if reset {
             self.universe.reset_world(self.selected);
@@ -645,11 +759,13 @@ impl App {
             } else {
                 Dimensions::Two
             };
+            let chunks = self.stream.as_ref().map(|s| s.chunks()).unwrap_or_default();
             let scene = Scene {
                 ship: &remote.me.body,
                 others: &remote.others,
                 props: &[],
                 content: &remote.content,
+                chunks: &chunks,
                 ground: remote.snapshot.ground,
             };
             let title = format!("visiting {}: {}", remote.host, remote.snapshot.world_name);
@@ -669,11 +785,13 @@ impl App {
                     name: v.name.clone(),
                 })
                 .collect();
+            let chunks = self.stream.as_ref().map(|s| s.chunks()).unwrap_or_default();
             let scene = Scene {
                 ship: &world.ship,
                 others: &others,
                 props: &world.props,
                 content: &world.content,
+                chunks: &chunks,
                 ground: world.laws.ground,
             };
             let title = format!("{}: {}", world.name, world.content.describe());
@@ -737,7 +855,15 @@ impl App {
                 )
             }
         };
-        let text = format!("{title} ({mode})\n{line}\n\n{controls}");
+        let detail = match (&self.stream, dims) {
+            (Some(s), Dimensions::Three) => format!(
+                "\n{} · quality {}",
+                s.status(),
+                TIERS[self.quality as usize]
+            ),
+            _ => String::new(),
+        };
+        let text = format!("{title} ({mode})\n{line}{detail}\n\n{controls}");
         painter.text(
             rect.left_top() + Vec2::new(12.0, 10.0),
             Align2::LEFT_TOP,
@@ -751,6 +877,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.simulate(ctx);
+        self.refresh_stream();
         egui::SidePanel::left("universe")
             .default_width(250.0)
             .show(ctx, |ui| self.universe_panel(ui));
