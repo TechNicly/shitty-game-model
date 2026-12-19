@@ -1,0 +1,23 @@
+title "chipschallenge"
+tags arcade classic maze gvgai collecting enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 pickup ball small still speed 0 count 1 place scatter
+kind k1 pickup ball small still speed 0 count 11 place scatter
+kind k2 pickup ball small still speed 0 count 1 place scatter
+kind k3 hazard spike small still speed 0 count 1 place scatter
+kind k4 hazard spike small still speed 0 count 1 place scatter
+on touch player k0 do remove second add score 3 ;
+on touch player k1 do remove second add score 1 ;
+on touch player k2 do remove second add score 5 ;
+on touch player k3 do sub lives 1 ;
+on touch player k4 do sub lives 1 ;
+on cleared k2 do win ;
+on dead do lose ;
+end
+name k0 "boots"
+name k1 "chip"
+name k2 "exit"
+name k3 "fire"
+name k4 "water"

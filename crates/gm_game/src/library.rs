@@ -12,6 +12,11 @@ pub struct Library {
     /// (file name without extension, game).
     pub games: Vec<(String, Game)>,
     pub maps: Vec<(String, Map)>,
+    /// Training-only games (`library/corpus/*.game`), translated from public game collections.
+    /// The game model learns from them; nothing offers them as games to play.
+    pub corpus: Vec<(String, Game)>,
+    /// Corpus files that didn't read. Kept apart: a rough translation isn't a library error.
+    pub corpus_errors: Vec<String>,
     /// Files that didn't read, with why.
     pub errors: Vec<String>,
 }
@@ -49,6 +54,12 @@ impl Library {
             match parse_text(&text) {
                 Ok(g) => lib.games.push((stem, g)),
                 Err(e) => lib.errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        for (path, text) in files(&dir.join("corpus"), "game") {
+            match parse_text(&text) {
+                Ok(g) => lib.corpus.push((stem(&path), g)),
+                Err(e) => lib.corpus_errors.push(format!("{}: {e}", path.display())),
             }
         }
         for (path, text) in files(&dir.join("maps"), "txt") {

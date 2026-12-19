@@ -10,6 +10,7 @@
 //! game's own kinds by role: pickups where the map has pickups, enemies where it has enemies.
 
 pub mod net;
+pub mod tagspace;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -24,6 +25,18 @@ use net::{Cache, Config, MapNet, PREFIX, SEQ};
 /// Map height and width in cells.
 pub const H: usize = 16;
 pub const W: usize = 24;
+
+/// Map styles in the corpus (`tools/mapcorpus/build_corpus.py`).
+pub const STYLES: &[&str] = &[
+    "arcade",
+    "climber",
+    "dungeon",
+    "ladders",
+    "library",
+    "platformer",
+    "puzzle",
+    "shooter",
+];
 
 /// What a cell does.
 pub const CELLS: [char; 11] = ['#', '.', '~', 'o', 'e', 'D', 'L', 'P', 'G', 'B', 'T'];
@@ -183,16 +196,21 @@ impl Rng {
 
 impl MapModel {
     /// Trains a fresh network for `steps` batches.
+    /// Trains a fresh network for `steps` batches. Style tokens start at their directions in
+    /// the shared tag space over `universe` (see [`tagspace`]).
     pub fn train(
         samples: &[Sample],
         steps: usize,
         seed: u64,
+        universe: &[String],
         mut report: impl FnMut(&Progress),
     ) -> Result<Self> {
         let styles: Vec<String> = samples.iter().map(|s| s.style.clone()).collect();
         let vocab = Vocab::new(&styles);
         let cfg = Config::small(vocab.len());
         let (net, varmap) = net::fresh(cfg).map_err(err)?;
+        tagspace::init_embedding(&varmap, "tok.weight", &vocab.tokens, "s:", universe)
+            .map_err(err)?;
         let mut seqs: Vec<Vec<u32>> = samples.iter().map(|s| encode(&vocab, s)).collect();
         let mut rng = Rng(seed);
         for i in (1..seqs.len()).rev() {

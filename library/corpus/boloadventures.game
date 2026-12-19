@@ -1,0 +1,14 @@
+title "boloadventures"
+tags arcade classic maze gvgai collecting
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 pickup ball small still speed 0 count 13 place scatter
+kind k1 pickup ball small still speed 0 count 1 place scatter
+on touch player k0 do remove second add score 1 ;
+on touch player k1 do remove second add score 5 ;
+on cleared k1 do win ;
+on dead do lose ;
+end
+name k0 "boulder"
+name k1 "goal"

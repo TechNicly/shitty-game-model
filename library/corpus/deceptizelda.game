@@ -1,0 +1,26 @@
+title "deceptizelda"
+tags arcade classic maze gvgai shooter collecting enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 pickup ball small still speed 0 count 1 place scatter
+kind k1 goal tall medium still speed 0 count 1 place far
+kind k2 goal tall medium still speed 0 count 1 place far
+kind k3 enemy spike medium wander speed 3 count 3 place far
+kind k4 prop box small still speed 0 count 1 place scatter
+kind k5 shot ball small still speed 40 count 0 place near
+on fire do shoot k5 ;
+on touch player k0 do remove second add score 1 ;
+on touch player k1 do win ;
+on touch player k2 do win ;
+on touch player k3 do sub lives 1 ;
+on touch k5 k3 do remove second remove first add score 2 ;
+on touch k5 k4 do remove second remove first add score 1 ;
+on dead do lose ;
+end
+name k0 "key"
+name k1 "largegoal"
+name k2 "smallgoal"
+name k3 "enemy"
+name k4 "vase"
+name k5 "sword"

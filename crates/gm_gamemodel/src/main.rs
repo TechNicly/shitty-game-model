@@ -38,7 +38,8 @@ fn main() {
                 vocab.len()
             );
             let t0 = Instant::now();
-            let trained = model::train(&set, vocab, epochs, 11, |p| {
+            let universe = gm_mapmodel::tagspace::universe(&m.library);
+            let trained = model::train(&set, vocab, epochs, 11, &universe, |p| {
                 println!(
                     "epoch {}/{}  step {}/{}  loss {:.3}  {:.0}s",
                     p.epoch + 1,

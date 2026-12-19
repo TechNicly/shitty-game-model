@@ -1,0 +1,13 @@
+title "crossfire"
+tags arcade classic maze gvgai enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 goal tall medium still speed 0 count 1 place far
+kind k1 enemy spike medium patrol speed 3 count 1 place far
+on touch player k0 do win ;
+on touch player k1 do sub lives 1 ;
+on dead do lose ;
+end
+name k0 "goal"
+name k1 "bomb"

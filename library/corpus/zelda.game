@@ -1,0 +1,20 @@
+title "zelda"
+tags arcade classic maze gvgai shooter collecting enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 goal tall medium still speed 0 count 1 place far
+kind k1 pickup ball small still speed 0 count 1 place scatter
+kind k2 enemy spike medium wander speed 3 count 3 place far
+kind k3 shot ball small still speed 40 count 0 place near
+on fire do shoot k3 ;
+on touch player k0 do win ;
+on touch player k1 do remove second add score 1 ;
+on touch player k2 do sub lives 1 ;
+on touch k3 k2 do remove second remove first add score 2 ;
+on dead do lose ;
+end
+name k0 "goal"
+name k1 "key"
+name k2 "enemy"
+name k3 "sword"

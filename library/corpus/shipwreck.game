@@ -1,0 +1,15 @@
+title "shipwreck"
+tags arcade classic maze gvgai collecting enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 pickup ball small still speed 0 count 2 place scatter
+kind k1 hazard spike small still speed 0 count 3 place scatter
+on touch player k0 do remove second add score 1 ;
+on every 5 do spawn k0 1 far ;
+on touch player k1 do sub lives 1 ;
+on time 90 do win ;
+on dead do lose ;
+end
+name k0 "good"
+name k1 "whirlpool"

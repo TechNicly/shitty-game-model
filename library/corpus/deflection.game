@@ -1,0 +1,18 @@
+title "deflection"
+tags arcade classic maze gvgai collecting
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 pickup ball small still speed 0 count 1 place scatter
+kind k1 pickup ball small still speed 0 count 1 place scatter
+kind k2 pickup ball small still speed 0 count 6 place scatter
+on touch player k0 do remove second add score 1 ;
+on touch player k1 do remove second add score 1 ;
+on touch player k2 do remove second add score 1 ;
+on cleared k0 do win ;
+on dead do lose ;
+on time 90 do lose ;
+end
+name k0 "blackhole"
+name k1 "bomb"
+name k2 "emptyplanet"

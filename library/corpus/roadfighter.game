@@ -1,0 +1,16 @@
+title "roadfighter"
+tags arcade classic maze gvgai enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 enemy spike medium patrol speed 3 count 2 place far
+kind k1 enemy spike medium patrol speed 3 count 14 place far
+on touch player k0 do sub lives 1 ;
+on every 30 do spawn k0 1 far ;
+on touch player k1 do sub lives 1 ;
+on every 5 do spawn k1 1 far ;
+on time 50 do win ;
+on dead do lose ;
+end
+name k0 "cars"
+name k1 "tree"

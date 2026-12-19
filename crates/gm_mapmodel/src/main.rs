@@ -41,7 +41,10 @@ fn main() {
             let samples = read_corpus(&text);
             println!("training on {} maps for {steps} steps", samples.len());
             let t0 = Instant::now();
-            let m = MapModel::train(&samples, steps, 5, |p| {
+            let lib = gm_game::library::Library::load(&root.join("library"));
+            let universe = gm_mapmodel::tagspace::universe(&lib);
+            println!("shared tag space: {} tags", universe.len());
+            let m = MapModel::train(&samples, steps, 5, &universe, |p| {
                 let held = p
                     .held_out
                     .map_or(String::new(), |h| format!("  held-out {h:.3}"));

@@ -594,8 +594,14 @@ impl GameModel {
     }
 
     /// The library's games as training data.
+    /// Everything training learns from: the library's games and the translated corpus.
     pub fn library_games(&self) -> Vec<Game> {
-        self.library.games.iter().map(|(_, g)| g.clone()).collect()
+        self.library
+            .games
+            .iter()
+            .chain(&self.library.corpus)
+            .map(|(_, g)| g.clone())
+            .collect()
     }
 
     /// All tags in the library, without size words.
@@ -604,6 +610,7 @@ impl GameModel {
             .library
             .games
             .iter()
+            .chain(&self.library.corpus)
             .flat_map(|(_, g)| tags_of(g))
             .collect();
         t.sort();

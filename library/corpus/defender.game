@@ -1,0 +1,18 @@
+title "defender"
+tags arcade classic maze gvgai shooter
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 enemy spike medium patrol speed 3 count 2 place far
+kind k1 prop box small still speed 0 count 40 place scatter
+kind k2 shot ball small still speed 40 count 0 place near
+on fire do shoot k2 ;
+on touch k2 k0 do remove second remove first add score 2 ;
+on every 5 do spawn k0 1 far ;
+on touch k2 k1 do remove second remove first ;
+on time 90 do win ;
+on dead do lose ;
+end
+name k0 "alien"
+name k1 "city"
+name k2 "sam"

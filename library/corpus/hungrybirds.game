@@ -1,0 +1,10 @@
+title "hungrybirds"
+tags arcade classic maze gvgai
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 goal tall medium still speed 0 count 1 place far
+on touch player k0 do win ;
+on dead do lose ;
+end
+name k0 "goal"

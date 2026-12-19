@@ -1,0 +1,14 @@
+title "firestorms"
+tags arcade classic maze gvgai collecting
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 goal tall medium still speed 0 count 1 place far
+kind k1 pickup ball small still speed 0 count 2 place scatter
+on touch player k0 do win ;
+on touch player k1 do remove second add score 1 ;
+on every 5 do spawn k1 1 far ;
+on dead do lose ;
+end
+name k0 "escape"
+name k1 "fire"

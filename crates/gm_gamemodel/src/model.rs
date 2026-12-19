@@ -299,11 +299,15 @@ pub struct Progress {
 }
 
 /// Trains a fresh network on `examples`.
+/// Trains a fresh network on `examples`. Tag tokens start at their directions in the shared
+/// tag space over `universe` (`gm_mapmodel::tagspace`), the same directions the map model's
+/// styles start from.
 pub fn train(
     examples: &[Example],
     vocab: Vocab,
     epochs: usize,
     seed: u64,
+    universe: &[String],
     mut report: impl FnMut(&Progress),
 ) -> Result<Trained> {
     let device = Device::Cpu;
@@ -311,6 +315,8 @@ pub fn train(
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
     let net = GameNet::new(cfg, vb).map_err(err)?;
+    gm_mapmodel::tagspace::init_embedding(&varmap, "tok.weight", &vocab.tokens, "t:", universe)
+        .map_err(err)?;
     let mut opt = candle_nn::AdamW::new(
         varmap.all_vars(),
         candle_nn::ParamsAdamW {

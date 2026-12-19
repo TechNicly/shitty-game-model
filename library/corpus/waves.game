@@ -1,0 +1,26 @@
+title "waves"
+tags arcade classic maze gvgai shooter enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 enemy spike medium patrol speed 3 count 2 place far
+kind k1 enemy spike medium patrol speed 3 count 1 place far
+kind k2 enemy spike medium patrol speed 3 count 2 place far
+kind k3 prop box small still speed 0 count 11 place scatter
+kind k4 shot ball small still speed 40 count 0 place near
+on fire do shoot k4 ;
+on touch player k0 do sub lives 1 ;
+on touch k4 k0 do remove second remove first add score 2 ;
+on every 5 do spawn k0 1 far ;
+on touch player k1 do sub lives 1 ;
+on touch player k2 do sub lives 1 ;
+on every 5 do spawn k2 1 far ;
+on touch k4 k3 do remove second remove first ;
+on time 90 do win ;
+on dead do lose ;
+end
+name k0 "alien"
+name k1 "laser"
+name k2 "rock"
+name k3 "asteroid"
+name k4 "sam"

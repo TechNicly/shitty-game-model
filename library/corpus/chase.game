@@ -1,0 +1,14 @@
+title "chase"
+tags arcade classic maze gvgai collecting enemies
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 pickup ball small still speed 0 count 7 place scatter
+kind k1 enemy spike medium chase speed 4 count 1 place far
+on touch player k0 do remove second add score 1 ;
+on touch player k1 do sub lives 1 ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "scared"
+name k1 "angry"

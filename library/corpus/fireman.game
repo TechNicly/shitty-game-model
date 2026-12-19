@@ -1,0 +1,16 @@
+title "fireman"
+tags arcade classic maze gvgai shooter
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 enemy spike medium still speed 0 count 20 place far
+kind k1 shot ball small still speed 40 count 0 place near
+on fire do shoot k1 ;
+on touch k1 k0 do remove second remove first add score 2 ;
+on every 5 do spawn k0 1 far ;
+on cleared k0 do win ;
+on dead do lose ;
+on time 120 do lose ;
+end
+name k0 "fire"
+name k1 "water"

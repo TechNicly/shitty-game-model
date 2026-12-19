@@ -160,6 +160,19 @@ def library():
             yield view, "library", win
 
 
+def gvgai():
+    """Arcade levels, written by tools/gamecorpus/vgdl_to_game.py in the shared alphabet."""
+    f = ROOT / "data" / "maps" / "gvgai_maps.txt"
+    if not f.exists():
+        return
+    for block in f.read_text().split("\n\n"):
+        grid = [r for r in block.splitlines() if r]
+        if len(grid) >= 4:
+            for win in windows(grid, "#", 4, 3, anchor_bottom=False):
+                if useful(win):
+                    yield "top", "arcade", win
+
+
 def mirror(win):
     return [r[::-1] for r in win]
 
@@ -182,6 +195,7 @@ def main():
         boxoban(),
         dcss(),
         library(),
+        gvgai(),
     ]
     by_style = {}
     for src in sources:

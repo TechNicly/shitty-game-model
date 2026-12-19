@@ -1,0 +1,24 @@
+title "lasers2"
+tags arcade classic maze gvgai shooter collecting
+game
+world 3d maze normal steady
+player walk lives 1 speed 9
+kind k0 pickup ball small still speed 0 count 1 place scatter
+kind k1 enemy spike medium patrol speed 3 count 2 place far
+kind k2 prop box small still speed 0 count 5 place scatter
+kind k3 prop box small still speed 0 count 2 place scatter
+kind k4 shot ball small still speed 40 count 0 place near
+on fire do shoot k4 ;
+on touch player k0 do remove second add score 5 ;
+on touch k4 k1 do remove second remove first ;
+on every 5 do spawn k1 1 far ;
+on touch k4 k2 do remove second remove first ;
+on touch k4 k3 do remove second remove first ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "goal"
+name k1 "laser"
+name k2 "lasercannon"
+name k3 "mirror"
+name k4 "boulder"
