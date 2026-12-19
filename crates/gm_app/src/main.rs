@@ -940,12 +940,13 @@ impl App {
 
         // The conversation: what you asked and what happened, newest at the bottom.
         if self.log.is_empty() {
-            ui.small(RichText::new("type anything: a world, things to add, or where to go").weak());
+            ui.small(RichText::new("type anything: a game, a world, things to add, or where to go").weak());
             for tip in [
+                "make shitty fallout",
+                "a snake game in a city with cops",
+                "a zombie shooter on the moon",
                 "a city with robots",
                 "teleport me into the sky",
-                "add a swarm of bees",
-                "low gravity hills, then take me home",
             ] {
                 if ui
                     .small_button(format!("\"{tip}\""))

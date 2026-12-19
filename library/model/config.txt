@@ -1,0 +1,5 @@
+vocab 240
+ctx 448
+dim 96
+heads 4
+layers 3
