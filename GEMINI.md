@@ -41,7 +41,7 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
 
 ## Controls rule
-Controls come from the control model (`gm_physics::ControlScheme::for_laws`), never hard-coded per screen: free flight in 3D, ground (space = jump) in 3D with gravity, flight on a 2D plane, platformer (A/D run, space or W jump) in 2D with gravity. A new law that changes how a world feels must pick or add a scheme there, and the HUD shows `scheme.help()`. Jumps only act when `grounded`, and the host applies them for visitors.
+Controls come from the control model (`gm_physics::ControlScheme::for_laws`), never hard-coded per screen: free flight in 3D, ground (space = jump) in 3D with gravity, flight on a 2D plane, platformer (A/D run, space or W jump) in 2D with gravity. A new law that changes how a world feels must pick or add a scheme there, and the HUD shows `scheme.help()`. Jumps only act when `grounded`, and the host applies them for visitors. Controllers (gilrs, `gm_app/src/pad.rs`) map through the same schemes and merge with the keyboard; A jumps where there is ground and brakes in space.
 
 ## Handoff rule
 Read `docs/HANDOFF.md` before touching `gm_model` or `gm_infer`. Model output must stay constrained to the engine vocabulary and pass through the same parser as typed words; explicit typed words override the model; keep the round-trip and held-out tests passing and update the measurements table when results change.

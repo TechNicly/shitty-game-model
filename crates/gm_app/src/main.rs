@@ -15,6 +15,7 @@
 
 mod llm;
 mod multiplayer;
+mod pad;
 mod universe;
 mod view2d;
 mod view3d;
@@ -94,6 +95,10 @@ struct App {
     stream: Option<Streamer>,
     /// Quality ceiling, 0 (shitty) to 3 (best).
     quality: u8,
+    /// Connected controllers.
+    pads: pad::Pads,
+    /// The controller in use, if any, for the on-screen help.
+    pad_name: Option<String>,
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -169,6 +174,8 @@ impl App {
             asked: None,
             last_reading: None,
             stream: None,
+            pads: pad::Pads::new(),
+            pad_name: None,
             quality: 2,
             toast: Some((
                 "welcome! this is a block world. describe your own world in the panel on the right"
@@ -355,10 +362,16 @@ impl App {
         // with that world's control scheme. Our own ship stays parked at home.
         let visiting = self.net.is_visiting();
         let scheme = self.current_scheme();
-        let controls = if typing {
+        let keys = if typing {
             Controls::default()
         } else {
             ctx.input(|i| read_controls(i, scheme))
+        };
+        let pad = self.pads.read();
+        self.pad_name = pad.as_ref().map(|(name, _)| name.clone());
+        let controls = match pad {
+            Some((_, state)) => pad::merge(keys, pad::controls(&state, scheme)),
+            None => keys,
         };
         let own = if visiting {
             Controls::default()
@@ -876,7 +889,15 @@ impl App {
             }
         };
         let scheme = self.current_scheme();
-        let controls = format!("{} controls:  {}", scheme.label(), scheme.help());
+        let controls = match &self.pad_name {
+            Some(name) => format!(
+                "{} controls:  {}\n{name}:  {}",
+                scheme.label(),
+                scheme.help(),
+                pad::help(scheme)
+            ),
+            None => format!("{} controls:  {}", scheme.label(), scheme.help()),
+        };
         let detail = match (&self.stream, dims) {
             (Some(s), Dimensions::Three) => format!(
                 "\n{} · quality {}",
