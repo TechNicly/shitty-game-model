@@ -6,7 +6,28 @@ december 2026 · measured against the engineering plan (docs/shitty-game-model-p
 
 this is an honest status check. every claim below was checked against the code in the repo, not against what was planned or said in chat. where something has only been checked by automated tests and never seen working in the running game, it says so.
 
-## 1. the short version
+## 0. update, 19 december (evening): the model of models
+
+since the roadmap below was written, the game model, the map model and their checkers were built. the plan's single "game model" is now treated as **one big model made of sub-models**, each small and trained on this pc, all sharing one tag space and one set of laws, each checked by bots before you see its output. the quality slider sets how hard each one iterates.
+
+| layer | what it does | status | checked by |
+|---|---|---|---|
+| orchestrator ("model model") | reads the prompt, runs the sub-models in order (game, then map, then behaviour), checks each and retries | **partly**: hand-written glue in `gm_gamemodel::make_with`, with retries per sub-model set by the quality slider (`Effort`). it doesn't learn its routing yet | tests |
+| game model | writes a game in the game language: things, rules, quests, dialogue | **mostly**: small transformer (`gm_gamemodel`), grammar-masked, trained on 36 library games + 46 translated arcade games (GVGAI) | grammar, story checker, bot, benchmark |
+| map model | draws the level a game is played on | **mostly**: small transformer (`gm_mapmodel`) with 2d positions, trained on ~30k real level layouts (platformers, dungeons, doom, sokoban, roguelike vaults, arcade), repaired until playable | jump-aware reach check, bot |
+| story checker ("god") | proves quests start and finish, npcs answer, the win is reachable, without playing | **done** (`gm_game::check`), all library games pass | tests |
+| walker | plays the game to prove you can physically get everywhere | **partly**: the bot plays games headless; it doesn't yet walk to every npc on purpose | library playthrough test |
+| behaviour model (robots, mobs, animals as tags) | learns how things move and react | **missing**: today things use fixed motions (wander, chase, flee, patrol) | - |
+| engine model | learns tuning (jump, drag, speeds) from real engines, inside the hand-written laws | **missing** | - |
+| ui model | builds the game's interface | **missing** | - |
+| shared tag space | every tag gets one direction, made orthonormal (modified gram-schmidt), used by every model's condition tokens | **done** (`gm_mapmodel::tagspace`) | tests |
+| one set of laws | jumping, gravity and energy from one place for the physics, the game engine, the bot, the map check, multiplayer and the ui | **done for jumping** (`gm_laws::jump`: same take-off speed everywhere, height = v²/2g) | tests (energy conserved through the arc) |
+
+training data is only ever training data: public level collections and translated games teach structure; nothing from them is offered as a preset (`tools/mapcorpus`, `tools/gamecorpus`).
+
+**still to prove**: the benchmark pass rate with both models trained, and the game, its map and the jump fix seen in the running app. next after that: chunked story games (each chunk story-checked before the next is written), the behaviour model, a walker that visits every npc, and the advanced panel showing each sub-model's iterations.
+
+## 1. the short version (written before the update above)
 
 what exists is a playable prototype of the plan's low tier path (section 4.1: "small language model on cpu, procedural fallback for terrain and objects with model-chosen parameters"). you type a sentence, a local 1.5b language model or a keyword reader picks a generator, a seed and a set of physics laws, and the engine builds an endless world you can fly or walk around in, alone or with other hosts. it runs fully offline.
 
