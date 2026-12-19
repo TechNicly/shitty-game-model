@@ -7,9 +7,13 @@
 //!
 //! The world's dimensions law drives everything: a 3D world gets a chase camera and full 3D
 //! flight, a 2D world gets a top-down view with the ship held on the plane.
+//!
+//! Multiplayer is dispersed: you can host your own universe for visitors and visit someone
+//! else's at the same time. There are no servers, only hosts.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod multiplayer;
 mod universe;
 mod view2d;
 mod view3d;
@@ -17,9 +21,16 @@ mod view3d;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Vec2};
 use gm_core::TickClock;
 use gm_laws::{Dimensions, GravityMode, Laws, PhysicsModel};
-use gm_physics::{Controls, Handling};
+use gm_physics::{Body, Controls, Handling};
+use multiplayer::Multiplayer;
 use std::time::Instant;
 use universe::{Universe, WorldId};
+
+/// Another player's ship, ready to draw.
+pub struct ShipView {
+    pub body: Body,
+    pub name: String,
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -42,6 +53,7 @@ struct App {
     last_frame: Instant,
     zoom: f32,
     status: String,
+    net: Multiplayer,
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -84,6 +96,12 @@ impl App {
             last_frame: Instant::now(),
             zoom: 6.0,
             status: String::new(),
+            net: {
+                let mut net = Multiplayer::new();
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                net.apply_args(&args, Instant::now());
+                net
+            },
         }
     }
 
@@ -94,27 +112,53 @@ impl App {
         let steps = self.clock.advance(elapsed);
         let dt = self.clock.dt_seconds();
         let typing = ctx.wants_keyboard_input();
-        let Some(world) = self.universe.world_mut(self.selected) else {
-            return;
+
+        // While visiting, the controls fly our ship in the other host's world, so read them
+        // with that world's dimensions. Our own ship stays parked at home.
+        let visiting = self.net.is_visiting();
+        let dims = match self.net.remote_view() {
+            Some(r) if r.snapshot.three_d => Dimensions::Three,
+            Some(_) => Dimensions::Two,
+            None => self
+                .universe
+                .world(self.selected)
+                .map(|w| w.laws.dimensions)
+                .unwrap_or(Dimensions::Three),
         };
         let controls = if typing {
             Controls::default()
         } else {
-            ctx.input(|i| read_controls(i, world.laws.dimensions))
+            ctx.input(|i| read_controls(i, dims))
         };
-        for _ in 0..steps {
-            let input = gm_physics::pilot(
-                &mut world.ship,
-                &world.laws,
-                &controls,
-                &Handling::default(),
-                dt,
-            );
-            let v = gm_physics::step(&mut world.ship, &world.laws, &world.limits, input, dt);
-            for violation in v {
-                *world.violations.entry(violation).or_insert(0) += 1;
+        let own_controls = if visiting {
+            Controls::default()
+        } else {
+            controls
+        };
+
+        if let Some(world) = self.universe.world_mut(self.selected) {
+            for _ in 0..steps {
+                let input = gm_physics::pilot(
+                    &mut world.ship,
+                    &world.laws,
+                    &own_controls,
+                    &Handling::default(),
+                    dt,
+                );
+                let v = gm_physics::step(&mut world.ship, &world.laws, &world.limits, input, dt);
+                for violation in v {
+                    *world.violations.entry(violation).or_insert(0) += 1;
+                }
             }
         }
+        // Visitors fly in our worlds under our laws, whatever world we're looking at.
+        for _ in 0..steps {
+            self.universe.step_visitors(dt);
+        }
+        let tick = self.clock.tick().0;
+        self.net
+            .host_frame(&mut self.universe, self.selected, tick, now);
+        self.net.visit_frame(&controls, steps > 0, now);
     }
 
     fn universe_panel(&mut self, ui: &mut egui::Ui) {
@@ -123,7 +167,8 @@ impl App {
         ui.separator();
         let mut action: Option<(WorldId, bool)> = None; // (world, true = add child, false = delete)
         egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - 80.0)
+            .id_salt("worlds")
+            .max_height(ui.available_height() * 0.4)
             .show(ui, |ui| {
                 for (id, depth) in self.universe.walk() {
                     let Some(world) = self.universe.world(id) else {
@@ -190,12 +235,26 @@ impl App {
             },
             None => {}
         }
+        if !self.status.is_empty() {
+            ui.small(&self.status);
+        }
         ui.separator();
-        ui.label(&self.status);
+        egui::ScrollArea::vertical()
+            .id_salt("multiplayer")
+            .show(ui, |ui| {
+                self.net.panel(ui, &mut self.universe, Instant::now());
+            });
     }
 
     fn laws_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("laws");
+        if self.net.is_visiting() {
+            ui.colored_label(
+                Color32::from_rgb(90, 170, 200),
+                "you're visiting another universe: its laws belong to its host. \
+                 these dials change your own world.",
+            );
+        }
         let Some(world) = self.universe.world_mut(self.selected) else {
             return;
         };
@@ -276,14 +335,73 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(8, 10, 18));
+
+        // Visiting: draw the other host's world from its snapshot.
+        if let Some(remote) = self.net.remote_view() {
+            let dims = if remote.snapshot.three_d {
+                Dimensions::Three
+            } else {
+                Dimensions::Two
+            };
+            let title = format!("visiting {}: {}", remote.host, remote.snapshot.world_name);
+            let line = format!(
+                "speed: {:.2} m/s (their limit {:.0})\nplayers here: {}",
+                remote.me.body.vel.length(),
+                remote.snapshot.speed_limit,
+                remote.others.len() + 1
+            );
+            self.draw_scene(
+                &painter,
+                rect,
+                dims,
+                &remote.me.body,
+                &remote.others,
+                &title,
+                &line,
+            );
+            return;
+        }
+
         let Some(world) = self.universe.world(self.selected) else {
             return;
         };
-        let ship = &world.ship;
+        let others: Vec<ShipView> = world
+            .visitors
+            .values()
+            .map(|v| ShipView {
+                body: v.ship,
+                name: v.name.clone(),
+            })
+            .collect();
+        let title = format!("world: {}", world.name);
+        let mut line = format!(
+            "speed: {:.2} m/s (limit {:.0})",
+            world.ship.vel.length(),
+            world.laws.speed_limit
+        );
+        if self.net.is_hosting() {
+            line.push_str(&format!("\nhosting: {} visitor(s) here", others.len()));
+        }
+        let (dims, ship) = (world.laws.dimensions, world.ship);
+        self.draw_scene(&painter, rect, dims, &ship, &others, &title, &line);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        dims: Dimensions,
+        ship: &Body,
+        others: &[ShipView],
+        title: &str,
+        line: &str,
+    ) {
+        let painter = painter.clone();
         let off = ship.pos.offset_from(&gm_math::WorldPos::ORIGIN);
-        let (mode, controls, place) = match world.laws.dimensions {
+        let (mode, controls, place) = match dims {
             Dimensions::Two => {
-                view2d::draw(&painter, rect, ship, self.zoom);
+                view2d::draw(&painter, rect, ship, others, self.zoom);
                 (
                     "2d top-down",
                     "W/S thrust  A/D turn  space brake",
@@ -295,7 +413,7 @@ impl App {
             }
             Dimensions::Three => {
                 let distance = (240.0 / self.zoom as f64).clamp(8.0, 400.0);
-                view3d::draw(&painter, rect, ship, distance);
+                view3d::draw(&painter, rect, ship, others, distance);
                 let dist = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
                 (
                     "3d chase camera",
@@ -309,10 +427,7 @@ impl App {
             }
         };
         let text = format!(
-            "world: {} ({mode})\nspeed: {:.2} m/s (limit {:.0})\n{place}\ncell: {:?}\ntick: {}\n\n{controls}",
-            world.name,
-            ship.vel.length(),
-            world.laws.speed_limit,
+            "{title} ({mode})\n{line}\n{place}\ncell: {:?}\ntick: {}\n\n{controls}",
             ship.pos.cell,
             self.clock.tick().0,
         );

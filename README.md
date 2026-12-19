@@ -30,6 +30,23 @@ cargo run -p gm_app
 - **Laws panel (right):** presets (realistic space, arcade 2D, platformer, zero gravity) and dials for physics model, gravity, speed limit, time scale, drag and momentum. The hard laws (no NaN, speed limit, energy cap, world range) are always enforced, and the panel counts every correction.
 - **Universe (left):** `+` adds a child world carved out of its parent's budget, `x` deletes a world and everything inside it and returns the budget. Children inherit their parent's laws and can't exceed its speed limit. Keep nesting and the budget runs out gracefully.
 
+## Multiplayer: no servers, only hosts
+
+Every player can host their own universe, and others visit it directly. You can host and visit at the same time: your universe keeps running for its visitors while you're away.
+
+- **Host:** tick "host my universe" in the multiplayer panel (or launch with `--host`). It shows the address others join at. The first time, Windows asks whether to allow `gm_app` through the firewall.
+- **Visit:** type the host's IP (or `ip:port`) and press visit (or launch with `--visit <address>`). Their worlds appear in the panel; click one to move there.
+- **The host is in charge of its worlds:** it runs every ship under its own laws, visitors only send their controls, and the host can kick anyone. Each visitor is charged to the world's budget, so a world can't be flooded.
+- **Over the internet:** the host forwards UDP port 47800 on their router. Steam relay (no port forwarding) comes in phase 7 of the plan.
+
+Try it on one PC with two copies:
+```powershell
+Start-Process cargo -ArgumentList 'run','-p','gm_app','--','--host-local','--name','host'
+```
+```powershell
+cargo run -p gm_app -- --visit 127.0.0.1 --name guest
+```
+
 ## Layout
 
 | Path | What it is |
@@ -39,6 +56,7 @@ cargo run -p gm_app
 | `crates/gm_governor` | `BudgetTree`: every world paid for by its parent |
 | `crates/gm_laws` | Laws of physics: soft dials, inheritance, hard laws |
 | `crates/gm_physics` | Physics step that obeys the laws |
+| `crates/gm_net` | Hosts-only multiplayer: UDP protocol, host and visitor |
 | `crates/gm_app` | The app (eframe/egui for now) |
 | `tools/lockcheck` | Blocks AI edits to protected files |
 | `scripts/` | `setup.ps1`, `check.ps1`, `get-references.ps1`, git hooks |

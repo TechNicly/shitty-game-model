@@ -31,4 +31,9 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 
 ## Dimensions rule
 The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
+- `gm_net`: dispersed multiplayer, no servers. Every player can host; visitors connect straight to a host. The host is authoritative: it simulates visitor ships under its own laws from their controls only (never positions, forces or law changes) and sends snapshots at 30 Hz. Versioned UDP protocol (`SGM1`), malformed packets dropped, per-visitor rate limit, timeouts, kick.
+- `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
 - `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.
+
+## Multiplayer rule
+Keep the dispersed model: hosts only, no central server. Anything a visitor sends is input, never state. Phase 7 replaces the UDP transport with QUIC and Steam relay behind the same `Host`/`Visitor` API.

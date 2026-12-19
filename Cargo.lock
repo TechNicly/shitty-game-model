@@ -1319,6 +1319,7 @@ dependencies = [
  "gm_governor",
  "gm_laws",
  "gm_math",
+ "gm_net",
  "gm_physics",
 ]
 
@@ -1339,6 +1340,10 @@ dependencies = [
 
 [[package]]
 name = "gm_math"
+version = "0.1.0"
+
+[[package]]
+name = "gm_net"
 version = "0.1.0"
 
 [[package]]

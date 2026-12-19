@@ -4,6 +4,7 @@
 //! precise however far the ship flies. This is a CPU renderer on top of egui's painter, enough
 //! for the starter; phase 4 replaces it with the wgpu renderer using the same camera maths.
 
+use crate::ShipView;
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke};
 use glam::{DQuat, DVec3};
 use gm_math::WorldPos;
@@ -114,8 +115,9 @@ fn stars() -> impl Iterator<Item = (DVec3, f32)> {
     })
 }
 
-/// Draws a 3D world from a chase camera behind `ship`. `distance` is the camera distance in m.
-pub fn draw(painter: &Painter, rect: Rect, ship: &Body, distance: f64) {
+/// Draws a 3D world from a chase camera behind `ship`, with other players' ships.
+/// `distance` is the camera distance in metres.
+pub fn draw(painter: &Painter, rect: Rect, ship: &Body, others: &[ShipView], distance: f64) {
     let cam = Camera::chase(ship.orientation, rect, distance);
 
     // Stars: infinitely far, so they only move when the ship turns.
@@ -212,11 +214,48 @@ pub fn draw(painter: &Painter, rect: Rect, ship: &Body, distance: f64) {
         Stroke::new(1.5_f32, Color32::from_rgb(120, 170, 255)),
     );
 
-    draw_ship(painter, &cam, DVec3::ZERO, ship.orientation);
+    // Other players' ships, far ones first so near ones draw on top.
+    let mut placed: Vec<(f64, DVec3, &ShipView)> = others
+        .iter()
+        .map(|o| {
+            let d = o.body.pos.offset_from(&ship.pos);
+            let at = DVec3::new(d[0], d[1], d[2]);
+            ((at - cam.eye).length(), at, o)
+        })
+        .collect();
+    placed.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, at, other) in placed {
+        draw_ship(
+            painter,
+            &cam,
+            at,
+            other.body.orientation,
+            Color32::from_rgb(90, 210, 230),
+        );
+        if let Some((label, _)) = cam.project(at + other.body.up() * 5.0) {
+            if rect.contains(label) {
+                painter.text(
+                    label,
+                    egui::Align2::CENTER_BOTTOM,
+                    &other.name,
+                    egui::FontId::proportional(12.0),
+                    Color32::from_rgb(170, 230, 240),
+                );
+            }
+        }
+    }
+
+    draw_ship(
+        painter,
+        &cam,
+        DVec3::ZERO,
+        ship.orientation,
+        Color32::from_rgb(230, 200, 90),
+    );
 }
 
 /// A small shaded ship mesh. Local axes: x forward, y left, z up.
-fn draw_ship(painter: &Painter, cam: &Camera, at: DVec3, orientation: DQuat) {
+fn draw_ship(painter: &Painter, cam: &Camera, at: DVec3, orientation: DQuat, base: Color32) {
     let v = [
         DVec3::new(6.0, 0.0, 0.0),   // 0 nose
         DVec3::new(-4.0, 4.5, 0.0),  // 1 left wing tip
@@ -234,7 +273,6 @@ fn draw_ship(painter: &Painter, cam: &Camera, at: DVec3, orientation: DQuat) {
     ];
     let world: Vec<DVec3> = v.iter().map(|p| at + orientation * *p).collect();
     let light = DVec3::new(0.4, 0.3, 1.0).normalize();
-    let base = Color32::from_rgb(230, 200, 90);
     let mut tris: Vec<(f64, Vec<Pos2>, Color32)> = Vec::new();
     for f in faces {
         let (a, b, c) = (world[f[0]], world[f[1]], world[f[2]]);

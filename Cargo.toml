@@ -6,6 +6,7 @@ members = [
     "crates/gm_governor",
     "crates/gm_laws",
     "crates/gm_physics",
+    "crates/gm_net",
     "crates/gm_app",
     "tools/lockcheck",
 ]
@@ -21,6 +22,7 @@ gm_core = { path = "crates/gm_core" }
 gm_governor = { path = "crates/gm_governor" }
 gm_laws = { path = "crates/gm_laws" }
 gm_physics = { path = "crates/gm_physics" }
+gm_net = { path = "crates/gm_net" }
 glam = "0.29"
 eframe = "0.31"
 serde = { version = "1", features = ["derive"] }

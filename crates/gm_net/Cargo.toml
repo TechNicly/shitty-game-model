@@ -1,0 +1,8 @@
+[package]
+name = "gm_net"
+description = "Dispersed multiplayer: every player hosts their own universe and visits others directly."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

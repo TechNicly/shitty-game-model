@@ -13,3 +13,4 @@ gm_core.workspace = true
 gm_governor.workspace = true
 gm_laws.workspace = true
 gm_physics.workspace = true
+gm_net.workspace = true
