@@ -453,7 +453,7 @@ impl App {
         let mut spec = gm_model::apply(&WorldSpec::default(), &self.model.interpret(&design));
         spec.recipe.seed = (made.novelty * 1e6) as u32 ^ secs.to_bits();
         self.set_spec(spec, format!("made \"{}\"", g.title));
-        let map = self.gamemodel.as_ref().and_then(|m| m.library.map_for(&g));
+        let map = made.map.clone();
         self.universe
             .start_game(self.selected, g.clone(), map, spec_seed(&made));
         let objective = self
@@ -940,7 +940,10 @@ impl App {
 
         // The conversation: what you asked and what happened, newest at the bottom.
         if self.log.is_empty() {
-            ui.small(RichText::new("type anything: a game, a world, things to add, or where to go").weak());
+            ui.small(
+                RichText::new("type anything: a game, a world, things to add, or where to go")
+                    .weak(),
+            );
             for tip in [
                 "make shitty fallout",
                 "a snake game in a city with cops",
@@ -1189,6 +1192,14 @@ impl App {
                         egui::Slider::new(&mut l.gravity, r.gravity.min..=r.gravity.max)
                             .text("gravity m/s²"),
                     );
+                    // The same jump law the physics, the bot, the map model and hosts use.
+                    if l.gravity_mode == gm_laws::GravityMode::Uniform && l.gravity > 0.0 {
+                        ui.weak(format!(
+                            "jump {:.1} m high, {:.1} s in the air (same legs, this gravity)",
+                            gm_laws::jump::height(l.gravity),
+                            gm_laws::jump::air_time(l.gravity)
+                        ));
+                    }
                     ui.add(
                         egui::Slider::new(
                             &mut l.speed_limit,

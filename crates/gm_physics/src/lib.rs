@@ -122,14 +122,10 @@ impl ControlScheme {
     }
 }
 
-/// Take-off speed for a jump about four metres high under the world's gravity.
-pub fn jump_speed(laws: &Laws) -> f64 {
-    let g = if laws.gravity_mode == GravityMode::Uniform {
-        laws.gravity.max(0.0)
-    } else {
-        0.0
-    };
-    (2.0 * g * 4.0).sqrt().max(4.0)
+/// Take-off speed for a jump: the same in every world (see [`gm_laws::jump`]), so the height
+/// follows gravity.
+pub fn jump_speed(_laws: &Laws) -> f64 {
+    gm_laws::jump::takeoff_speed()
 }
 
 /// How strongly a body responds to controls.
@@ -719,13 +715,16 @@ mod tests {
     }
 
     #[test]
-    fn jumps_are_higher_in_low_gravity_but_never_tiny() {
-        let moon = jump_speed(&gm_laws::traits::compose(&["low-g"]));
-        let heavy = jump_speed(&gm_laws::traits::compose(&["heavy"]));
+    fn jumps_are_higher_in_low_gravity() {
+        let moon_laws = gm_laws::traits::compose(&["low-g"]);
+        let heavy_laws = gm_laws::traits::compose(&["heavy"]);
+        let moon = gm_laws::jump::height(gm_laws::jump::gravity_of(&moon_laws));
+        let heavy = gm_laws::jump::height(gm_laws::jump::gravity_of(&heavy_laws));
         assert!(
-            heavy > moon,
-            "takeoff speed scales with gravity so jump height stays similar"
+            moon > 5.0 * heavy,
+            "same legs, so the moon jump is far higher"
         );
+        assert_eq!(jump_speed(&moon_laws), jump_speed(&heavy_laws));
         assert!(jump_speed(&gm_laws::traits::compose(&["zero-g"])) >= 4.0);
     }
 

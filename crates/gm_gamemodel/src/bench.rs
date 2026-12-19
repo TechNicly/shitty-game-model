@@ -30,6 +30,11 @@ const GENRES: &[&str] = &[
     "delivery game",
     "western",
     "pirate game",
+    "dungeon crawler",
+    "platformer level",
+    "haunted mansion",
+    "space station shooter",
+    "cave level",
 ];
 const SUBJECTS: &[&str] = &[
     "zombies",
@@ -121,9 +126,13 @@ impl Row {
     }
 }
 
-fn play(g: &Game, lib: &GameModel, idle: bool, seed: u64) -> Option<(Outcome, f64, usize)> {
+fn play(
+    g: &Game,
+    map: Option<gm_game::maze::Map>,
+    idle: bool,
+    seed: u64,
+) -> Option<(Outcome, f64, usize)> {
     let g = g.clone();
-    let map = lib.library.map_for(&g);
     std::panic::catch_unwind(move || {
         let me = PlayerView {
             pos: DVec3::new(0.0, 0.0, 3.0),
@@ -171,8 +180,8 @@ pub fn run(model: &GameModel, n: usize, seed: u64, mut each: impl FnMut(&Row)) -
         let p = prompt(&mut rng);
         let made = model.make(&p, seed.wrapping_add(i as u64 * 104729));
         let g = &made.game;
-        let bot = play(g, model, false, i as u64);
-        let idle = play(g, model, true, i as u64);
+        let bot = play(g, made.map.clone(), false, i as u64);
+        let idle = play(g, made.map.clone(), true, i as u64);
         let runs = bot.is_some() && idle.is_some();
         let winnable = bot.is_some_and(|b| b.0 == Outcome::Won);
         let names: Vec<String> = g.names.iter().flatten().cloned().collect();

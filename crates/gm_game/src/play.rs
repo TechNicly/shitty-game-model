@@ -164,6 +164,17 @@ pub fn world_design(w: &World) -> String {
     format!("{terrain}, {gravity}, {pace}, {}", w.dims.word())
 }
 
+/// Gravity in m/s^2 for a game's gravity word, from the same traits the app's laws use.
+pub fn gravity_of(g: Gravity) -> f64 {
+    let word = match g {
+        Gravity::Zero => return 0.0,
+        Gravity::Low => "low-g",
+        Gravity::Normal => "gravity",
+        Gravity::Heavy => "heavy",
+    };
+    gm_laws::jump::gravity_of(&gm_laws::traits::compose(&[word]))
+}
+
 pub fn radius(s: Size) -> f64 {
     match s {
         Size::Small => 0.9,

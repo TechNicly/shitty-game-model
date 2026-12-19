@@ -1,0 +1,12 @@
+[package]
+name = "gm_mapmodel"
+description = "The map model: a small transformer trained on real level layouts that writes new, checked, playable maps."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gm_game.workspace = true
+gm_laws.workspace = true
+candle-core = "0.11"
+candle-nn = "0.11"

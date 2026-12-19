@@ -7,6 +7,7 @@
 
 use glam::DVec3;
 
+pub mod jump;
 pub mod traits;
 
 /// How a world moves things.

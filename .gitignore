@@ -4,3 +4,4 @@
 /assets/third_party/*
 !/assets/third_party/README.md
 *.pdb
+/data/

@@ -300,12 +300,7 @@ pub fn simulate(play: &mut Play, ground: &dyn Ground, seconds: f64, idle: bool) 
     };
     let falls = play.game.world.gravity != Gravity::Zero && play.game.player.motion != PMove::Fly;
     let two_d = play.game.world.dims == Dims::Two;
-    let g = match play.game.world.gravity {
-        Gravity::Zero => 0.0,
-        Gravity::Low => 1.6,
-        Gravity::Normal => 9.8,
-        Gravity::Heavy => 20.0,
-    };
+    let g = crate::play::gravity_of(play.game.world.gravity);
     let mut vy = 0.0;
     let mut t = 0.0;
     while t < seconds && play.outcome == Outcome::Playing {
@@ -325,7 +320,7 @@ pub fn simulate(play: &mut Play, ground: &dyn Ground, seconds: f64, idle: bool) 
             let floor = play.settle(me.pos, play.player_radius, ground).y;
             let standing = me.pos.y <= floor + 0.05;
             if standing && input.jump {
-                vy = (2.0 * g * 5.0_f64).sqrt();
+                vy = gm_laws::jump::takeoff_speed();
             }
             vy -= g * dt;
             me.pos.y += vy * dt;

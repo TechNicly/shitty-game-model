@@ -18,8 +18,9 @@ pub mod scale;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use gm_game::lang::{expect, parse_tokens, Role, Stop};
+use gm_game::lang::{expect, parse_tokens, Role, Stop, Terrain};
 use gm_game::library::Library;
+use gm_game::maze::Map;
 use gm_game::Game;
 
 use data::{tags_of, Depth, Rng};
@@ -293,13 +294,54 @@ pub struct Made {
     pub novelty: f64,
     pub closest: String,
     pub notes: Vec<String>,
+    /// The map the map model drew for it, if the game is played on a map.
+    pub map: Option<Map>,
 }
+
+/// Prompt words that ask for a level to move through, so the game gets a drawn map.
+const MAP_WORDS: &[&str] = &[
+    "level",
+    "levels",
+    "dungeon",
+    "dungeons",
+    "maze",
+    "labyrinth",
+    "platformer",
+    "cave",
+    "caves",
+    "rooms",
+    "castle",
+    "mansion",
+    "base",
+    "bunker",
+    "station",
+    "sewer",
+    "sewers",
+    "tomb",
+    "temple",
+    "vault",
+    "fortress",
+    "prison",
+    "sokoban",
+    "map",
+    "metroidvania",
+    "roguelike",
+    "crawler",
+    "house",
+    "office",
+    "school",
+    "mall",
+    "hospital",
+    "ship",
+];
 
 /// Everything needed to write games.
 pub struct GameModel {
     pub trained: Option<Trained>,
     pub scale: ScaleModel,
     pub library: Library,
+    /// The map model, if it has been trained (`library/model/map`).
+    pub maps: Option<gm_mapmodel::MapModel>,
     /// noun -> role counts, from library names.
     roles: HashMap<String, HashMap<&'static str, u32>>,
 }
@@ -316,6 +358,7 @@ impl GameModel {
         let games: Vec<Game> = library.games.iter().map(|(_, g)| g.clone()).collect();
         let scale = ScaleModel::fit(&games, 1.0);
         let trained = Trained::load(&model_dir(library_dir)).ok();
+        let maps = gm_mapmodel::MapModel::load(&model_dir(library_dir).join("map")).ok();
         let mut roles: HashMap<String, HashMap<&'static str, u32>> = HashMap::new();
         for g in &games {
             for (k, n) in g.names.iter().enumerate() {
@@ -334,6 +377,7 @@ impl GameModel {
             trained,
             scale,
             library,
+            maps,
             roles,
         }
     }
@@ -385,6 +429,15 @@ impl GameModel {
         let mut tags = reading.tags.clone();
         tags.push(depth.word().to_string());
         game.tags = tags;
+        let wants_map = prompt
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| MAP_WORDS.contains(&w));
+        if wants_map && game.world.terrain != Terrain::Maze {
+            game.world.terrain = Terrain::Maze;
+            notes.push("the prompt asks for a level, so it's played on a drawn map".into());
+        }
+        let map = self.draw_map(&game, seed, &mut notes);
         let (closest, novelty) = self.closest(&game);
         Made {
             game,
@@ -394,7 +447,37 @@ impl GameModel {
             novelty,
             closest,
             notes,
+            map,
         }
+    }
+
+    /// A map for a game played on one, drawn by the map model and bound to the game's kinds.
+    /// Without a map model the engine carves a maze instead.
+    pub fn draw_map(&self, game: &Game, seed: u64, notes: &mut Vec<String>) -> Option<Map> {
+        if game.world.terrain != Terrain::Maze {
+            return None;
+        }
+        let Some(m) = &self.maps else {
+            notes.push("no map model yet, so the engine carves a maze".into());
+            return None;
+        };
+        let (view, style) = gm_mapmodel::fit(game, &game.tags);
+        let t0 = std::time::Instant::now();
+        // Jump reach from the same law the physics runs, at this game's gravity and speed.
+        let g = gm_game::play::gravity_of(game.world.gravity);
+        let jump = gm_laws::jump::reach_cells(g, game.player.speed as f64, gm_game::maze::CELL);
+        let (grid, rep) = m.make(view, style, jump, seed)?;
+        notes.push(format!(
+            "map drawn by the map model ({} view, {style} style) in {:.1}s, {} tr{}: {} of {} open cells reachable, goal {}",
+            view.word(),
+            t0.elapsed().as_secs_f32(),
+            rep.attempts,
+            if rep.attempts == 1 { "y" } else { "ies" },
+            rep.reachable,
+            rep.open,
+            if rep.goal_reachable { "reachable" } else { "not reachable" },
+        ));
+        Some(grid.bind(game))
     }
 
     /// Without a model: the library game sharing the most tags, mutated a few times.

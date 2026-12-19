@@ -1816,6 +1816,8 @@ dependencies = [
  "candle-nn",
  "glam",
  "gm_game",
+ "gm_laws",
+ "gm_mapmodel",
 ]
 
 [[package]]
@@ -1841,6 +1843,16 @@ name = "gm_laws"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "gm_mapmodel"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "gm_game",
+ "gm_laws",
 ]
 
 [[package]]

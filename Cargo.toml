@@ -12,6 +12,7 @@ members = [
     "crates/gm_infer",
     "crates/gm_game",
     "crates/gm_gamemodel",
+    "crates/gm_mapmodel",
     "crates/gm_app",
     "tools/lockcheck",
 ]
@@ -33,6 +34,7 @@ gm_model = { path = "crates/gm_model" }
 gm_infer = { path = "crates/gm_infer" }
 gm_game = { path = "crates/gm_game" }
 gm_gamemodel = { path = "crates/gm_gamemodel" }
+gm_mapmodel = { path = "crates/gm_mapmodel" }
 glam = "0.29"
 eframe = "0.31"
 serde = { version = "1", features = ["derive"] }
