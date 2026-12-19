@@ -46,9 +46,21 @@ From the command line: `cargo run -p gm_app -- --example city --seed 9` or `--pr
 
 **Nest worlds.** On the left, `+` makes a world inside a world (same traits, new seed), paid for out of its parent's budget; `x` deletes it and everything inside.
 
+## The local model
+
+The describe box can be read by a small language model running on your own PC: no account, no API, nothing leaves the machine. Get it once:
+
+```powershell
+.\scripts\get-model.ps1
+```
+
+That downloads Qwen2.5 1.5B Instruct (about 1.07 GB, Apache-2.0) into `models\`. Add `-Small` for the 0.5B version (469 MB, faster, misreads more). Restart the game and the world panel says **read by: local model**. Now you can write things like `a lonely trek across dunes` or `downtown at night`. The model answers only in engine words, shows how sure it was, and anything you type explicitly (`2d`, `low-g`, `seed 9`) always wins. About 1.5 s per description on a CPU. Without the model, the instant keyword reader is used. Details, research and measurements: `docs/HANDOFF.md`.
+
+To build without the model at all: `cargo run -p gm_app --no-default-features`.
+
 ## How it fits together
 
-- `gm_model` is the game-model seam: anything implementing `WorldModel` turns a description into a `Design`. Today it's a keyword model (offline, typo-tolerant, understands negation). A local LLM plugs in behind the same trait later.
+- `gm_model` is the game-model seam: anything implementing `WorldModel` turns a description into a `Design`. The keyword model is instant and always there; `gm_infer` adds the local language model behind the same trait.
 - `gm_worldgen` turns a `Recipe` (generator + seed) into content: collision, a 3D mesh and a 2D slice. Content is never stored or sent: multiplayer visitors get the 8-byte recipe and rebuild the world themselves.
 - `gm_laws` builds laws from traits; `gm_physics` moves bodies under those laws and collides them with the content.
 ## Multiplayer: no servers, only hosts
@@ -80,6 +92,7 @@ cargo run -p gm_app -- --visit 127.0.0.1 --name guest
 | `crates/gm_net` | Hosts-only multiplayer: UDP protocol, host and visitor |
 | `crates/gm_worldgen` | Procedural worlds from recipes: blocks, hills, asteroids, city |
 | `crates/gm_model` | The game-model seam: descriptions to world designs |
+| `crates/gm_infer` | Local language model: constrained decoding, prefix caching, background worker |
 | `crates/gm_app` | The app (eframe/egui for now) |
 | `tools/lockcheck` | Blocks AI edits to protected files |
 | `scripts/` | `setup.ps1`, `check.ps1`, `get-references.ps1`, git hooks |

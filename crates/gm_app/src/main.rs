@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod llm;
 mod multiplayer;
 mod universe;
 mod view2d;
@@ -72,6 +73,10 @@ struct App {
     model: Box<dyn WorldModel>,
     prompt: String,
     toast: Option<(String, Instant)>,
+    /// The local language model, if installed. Reads descriptions on a background thread.
+    llm: llm::Llm,
+    /// A description typed while the model was loading, to refine once it's ready.
+    queued: Option<String>,
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -128,6 +133,8 @@ impl App {
             },
             model: Box::new(KeywordModel),
             prompt: EXAMPLES[0].prompt.to_string(),
+            llm: llm::Llm::start(),
+            queued: None,
             toast: Some((
                 "welcome! this is a block world. describe your own world in the panel on the right"
                     .into(),
@@ -182,8 +189,18 @@ impl App {
         self.set_spec(spec, format!("example: {}", ex.name));
     }
 
-    /// Applies the describe box to the selected world.
+    /// Applies the describe box to the selected world. With a local model loaded, the model
+    /// reads it on a background thread and the result lands in a moment; otherwise the
+    /// keyword model reads it right away.
     fn make_it(&mut self) {
+        if self.llm.ready() && !self.prompt.trim().is_empty() && self.llm.submit(&self.prompt) {
+            self.say("the local model is reading that...");
+            return;
+        }
+        if self.llm.loading() && !self.prompt.trim().is_empty() {
+            // Answer instantly with keywords now; the model refines it when it's ready.
+            self.queued = Some(self.prompt.clone());
+        }
         let Some(w) = self.universe.world(self.selected) else {
             return;
         };
@@ -197,7 +214,36 @@ impl App {
         self.set_spec(spec, summary);
     }
 
+    /// Applies a finished reading from the local model.
+    fn take_llm_result(&mut self) {
+        if self.llm.ready() {
+            if let Some(text) = self.queued.take() {
+                if self.llm.submit(&text) {
+                    self.say("the local model is ready and is refining your last description...");
+                }
+            }
+        }
+        let Some((design, took)) = self.llm.poll() else {
+            return;
+        };
+        let Some(w) = self.universe.world(self.selected) else {
+            return;
+        };
+        if design.is_empty() {
+            self.say(format!(
+                "the local model found nothing to change ({:.1}s)",
+                took.as_secs_f32()
+            ));
+            return;
+        }
+        let spec = gm_model::apply(&w.spec, &design);
+        let note = design.notes.first().cloned().unwrap_or_default();
+        let msg = format!("{} · {note} · {:.1}s", spec.summary(), took.as_secs_f32());
+        self.set_spec(spec, msg);
+    }
+
     fn simulate(&mut self, ctx: &egui::Context) {
+        self.take_llm_result();
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_frame).as_nanos() as u64;
         self.last_frame = now;
@@ -344,30 +390,48 @@ impl App {
         }
         let design = self.model.interpret(&self.prompt);
         let preview = gm_model::apply(&current, &design);
+        let model_on = self.llm.loaded();
+        let thinking = self.llm.busy();
         ui.horizontal(|ui| {
+            let can = if model_on {
+                !thinking && !self.prompt.trim().is_empty()
+            } else {
+                preview != current
+            };
             if ui
-                .add_enabled(preview != current, egui::Button::new("make it"))
+                .add_enabled(can, egui::Button::new("make it"))
                 .on_hover_text("or press enter")
                 .clicked()
             {
                 make = true;
             }
-            if preview != current {
-                ui.small(format!("will become: {}", preview.summary()));
-            } else if !self.prompt.trim().is_empty() {
+            if thinking {
+                ui.add(egui::Spinner::new());
+                ui.small("thinking...");
+            } else if preview != current {
+                let lead = if model_on {
+                    "quick preview"
+                } else {
+                    "will become"
+                };
+                ui.small(format!("{lead}: {}", preview.summary()));
+            } else if !self.prompt.trim().is_empty() && !model_on {
                 ui.small("that's already this world");
             }
         });
+        if model_on && !thinking {
+            ui.small("press enter and the local model reads it properly");
+        }
         if !design.notes.is_empty() {
             ui.small(format!("read as: {}", design.notes.join(", ")));
         }
-        if !design.unknown.is_empty() {
+        if !design.unknown.is_empty() && !model_on {
             ui.small(
                 RichText::new(format!("didn't understand: {}", design.unknown.join(", ")))
                     .color(Color32::from_rgb(200, 150, 90)),
             );
         }
-        ui.small(RichText::new(format!("read by: {}", self.model.name())).weak());
+        ui.small(RichText::new(format!("read by: {}", self.llm.status_text())).weak());
 
         // Examples: each is just a prompt plus a seed.
         ui.separator();

@@ -288,6 +288,69 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Words that name a generator outright (not loose associations like "town" or "rocks").
+const EXPLICIT_GENERATORS: &[(&str, Kind)] = &[
+    ("blocks", Kind::Blocks),
+    ("hills", Kind::Hills),
+    ("asteroids", Kind::Asteroids),
+    ("city", Kind::City),
+    ("empty", Kind::Empty),
+];
+
+/// Reads only what a description states outright: exact engine words (`2d`, `low-g`,
+/// `city`, `block world`), fixed phrases (`low gravity`), negations (`no gravity`), seeds and
+/// rerolls. No loose associations and no typo guesses. When a language model reads the same
+/// text, these explicit words are the ones allowed to override it.
+pub fn read_explicit(text: &str) -> Design {
+    let mut d = Design::default();
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < words.len() {
+        let (w, next) = (words[i], words.get(i + 1).copied());
+        if let Some(n) = next {
+            let pair = format!("{w} {n}");
+            if w == "seed" {
+                if let Ok(s) = n.parse::<u32>() {
+                    d.seed = Some(s);
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(k) = Kind::ALL.into_iter().find(|k| k.label() == pair) {
+                d.generator = Some(k);
+                i += 2;
+                continue;
+            }
+            if let Some((_, k)) = TRAIT_PHRASES.iter().find(|(p, _)| *p == pair) {
+                traits::add(&mut d.traits, k);
+                i += 2;
+                continue;
+            }
+            if NEGATIONS.contains(&w) {
+                if let Some((_, k)) = NEGATED.iter().find(|(word, _)| *word == n) {
+                    traits::add(&mut d.traits, k);
+                    d.notes.push(format!("{w} {n} = {k}"));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(t) = TRAITS.iter().find(|t| t.key == w) {
+            traits::add(&mut d.traits, t.key);
+        } else if let Some((_, k)) = EXPLICIT_GENERATORS.iter().find(|(g, _)| *g == w) {
+            d.generator = Some(*k);
+        } else if REROLL_WORDS.contains(&w) {
+            d.reroll = true;
+        }
+        i += 1;
+    }
+    d
+}
+
 /// The built-in model: keyword reading with typo tolerance and negation.
 pub struct KeywordModel;
 
@@ -328,9 +391,11 @@ impl KeywordModel {
             .chain(GENERATOR_WORDS.iter().map(|(w, _)| *w))
             .chain(REROLL_WORDS.iter().copied())
             .chain(std::iter::once("space"));
+        let first = word.chars().next();
         vocab
             .map(|v| (edit_distance(word, v), v))
-            .filter(|(d, v)| *d <= budget && v.chars().count() >= 3)
+            // Real typos rarely hit the first letter; this stops "night" becoming "tight".
+            .filter(|(d, v)| *d <= budget && v.chars().count() >= 3 && v.chars().next() == first)
             .min_by_key(|(d, _)| *d)
             .map(|(_, v)| v)
     }
@@ -541,6 +606,55 @@ mod tests {
         }
         // Example names work as words too.
         assert_eq!(read("rolling hills").generator, Some(Kind::Hills));
+    }
+
+    #[test]
+    fn summaries_round_trip_exactly() {
+        // The text a world shows about itself reads back as that same world, so language and
+        // engine can never drift apart.
+        for ex in EXAMPLES {
+            let mut spec = apply(&WorldSpec::default(), &read(ex.prompt));
+            spec.recipe.seed = ex.seed;
+            let back = apply(&WorldSpec::default(), &read(&spec.summary()));
+            let mut expect = spec.clone();
+            if expect.recipe.kind == Kind::Empty {
+                expect.recipe.seed = back.recipe.seed; // empty worlds have nothing to seed
+            }
+            assert_eq!(back, expect, "{}: {}", ex.name, spec.summary());
+        }
+    }
+
+    #[test]
+    fn every_trait_word_reads_as_itself() {
+        for t in TRAITS {
+            assert_eq!(read(t.key).traits, vec![t.key], "{}", t.key);
+        }
+        for k in Kind::ALL {
+            assert_eq!(read(k.label()).generator, Some(k), "{}", k.label());
+        }
+    }
+
+    #[test]
+    fn explicit_reading_only_takes_stated_words() {
+        let d = read_explicit("a 2d city on a red planet, low gravity, no drag, seed 9, another");
+        assert_eq!(d.generator, Some(Kind::City));
+        assert!(d.traits.contains(&"2d"));
+        assert!(d.traits.contains(&"low-g"));
+        assert!(d.traits.contains(&"vacuum"));
+        assert!(
+            !d.traits.contains(&"gravity"),
+            "\"planet\" is an association, not explicit"
+        );
+        assert_eq!(d.seed, Some(9));
+        assert!(d.reroll);
+        assert!(read_explicit("downtown at night").is_empty());
+        assert!(read_explicit("floating rocks in a town").is_empty());
+    }
+
+    #[test]
+    fn typo_fixes_keep_the_first_letter() {
+        assert!(read("downtown at night").notes.is_empty());
+        assert!(read("gravty").traits.contains(&"gravity"));
     }
 
     #[test]

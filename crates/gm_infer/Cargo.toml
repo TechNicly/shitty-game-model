@@ -1,0 +1,17 @@
+[package]
+name = "gm_infer"
+description = "Local inference: runs a small open-weights language model on this machine. No network access."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gm_laws.workspace = true
+gm_model.workspace = true
+gm_worldgen.workspace = true
+candle-core = "0.11"
+candle-transformers = "0.11"
+candle-nn = "0.11"
+tracing = "0.1"
+# No default features: in particular no "http", so the tokenizer can never download anything.
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }

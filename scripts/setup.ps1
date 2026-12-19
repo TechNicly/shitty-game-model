@@ -1,7 +1,8 @@
 # One-time setup for shitty game model. From the repo folder:
 #   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 # Add -WithGemini to also install Node.js and the Gemini CLI for the plan's prompts.
-param([switch]$WithGemini, [switch]$SkipInstall)
+# Add -WithModel to also download the local language model (about 1.07 GB).
+param([switch]$WithGemini, [switch]$WithModel, [switch]$SkipInstall)
 
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
@@ -43,6 +44,8 @@ Write-Host '==> building and testing (first build takes a few minutes)' -Foregro
 cargo test --workspace
 if ($LASTEXITCODE -ne 0) { Write-Host 'build or tests failed, see above' -ForegroundColor Red; exit 1 }
 
+if ($WithModel) { powershell -NoProfile -ExecutionPolicy Bypass -File scripts\get-model.ps1 }
+
 if (-not (Test-Path .git)) { git init -b main | Out-Null }
 git config core.hooksPath scripts/hooks
 
@@ -50,4 +53,5 @@ Write-Host ''
 Write-Host 'ready. next:' -ForegroundColor Green
 Write-Host '  cargo run -p gm_app          # play the starter'
 Write-Host '  .\scripts\check.ps1          # run every check'
+Write-Host '  .\scripts\get-model.ps1     # optional: the local language model (about 1 GB)'
 Write-Host '  see docs\NEXT.md for the first Gemini prompts'

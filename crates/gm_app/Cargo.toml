@@ -16,3 +16,9 @@ gm_physics.workspace = true
 gm_net.workspace = true
 gm_worldgen.workspace = true
 gm_model.workspace = true
+gm_infer = { workspace = true, optional = true }
+
+[features]
+# The local language model. Build without it: cargo run -p gm_app --no-default-features
+default = ["llm"]
+llm = ["dep:gm_infer"]

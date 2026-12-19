@@ -9,6 +9,7 @@ members = [
     "crates/gm_net",
     "crates/gm_worldgen",
     "crates/gm_model",
+    "crates/gm_infer",
     "crates/gm_app",
     "tools/lockcheck",
 ]
@@ -27,6 +28,7 @@ gm_physics = { path = "crates/gm_physics" }
 gm_net = { path = "crates/gm_net" }
 gm_worldgen = { path = "crates/gm_worldgen" }
 gm_model = { path = "crates/gm_model" }
+gm_infer = { path = "crates/gm_infer" }
 glam = "0.29"
 eframe = "0.31"
 serde = { version = "1", features = ["derive"] }

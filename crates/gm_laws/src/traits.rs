@@ -232,7 +232,7 @@ pub static TRAITS: &[Trait] = &[
         key: "vacuum",
         group: Group::Medium,
         hint: "no drag at all",
-        words: &["vacuum", "void", "empty"],
+        words: &["vacuum", "void", "airless"],
         apply: |l| l.linear_drag = 0.0,
     },
     Trait {

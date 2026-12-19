@@ -33,11 +33,15 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 - `gm_app/multiplayer.rs`: hosting, visiting (both at once allowed), world switching, kick, launch options `--host`, `--host-local`, `--visit`, `--name`, `--port`. Visitors are charged to their world's budget.
 - `gm_worldgen`: `Recipe { kind, seed }` -> `Content` (collision via `gm_physics::Collider`, face list for 3D, side slice for 2D). Generators: Empty, Blocks, Hills, Asteroids, City. Deterministic: same recipe, same world.
 - `gm_model`: the game-model seam. `WorldModel::interpret(text) -> Design`; `apply(spec, design) -> WorldSpec`. `KeywordModel` today (typos, negation, phrases, seeds, rerolls). `EXAMPLES` are prompts plus seeds. A local LLM must implement the same trait and only ever produce a `Design`.
+- `gm_infer`: local LLM (Candle, Qwen2 GGUF, CPU). `AnswerGrammar` constrains every generated token to engine words; `Answer` carries a confidence; the system prompt's attention cache is computed once (prefix caching, vendored `qwen2.rs` with `Clone`); `Worker` runs it on a thread; `LlmWorldModel` implements `WorldModel`. No networking dependencies.
 - `gm_laws::traits`: stackable traits, one per group, composed into `Laws`.
 - `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.
 
 ## Dimensions rule
 The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
+
+## Handoff rule
+Read `docs/HANDOFF.md` before touching `gm_model` or `gm_infer`. Model output must stay constrained to the engine vocabulary and pass through the same parser as typed words; explicit typed words override the model; keep the round-trip and held-out tests passing and update the measurements table when results change.
 
 ## World rule
 A world is a `WorldSpec` (traits + recipe). Never store or send generated content; store and send the recipe and regenerate.
