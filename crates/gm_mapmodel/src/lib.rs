@@ -406,11 +406,12 @@ impl MapModel {
         view: View,
         style: &str,
         jump: (usize, usize),
+        tries: u32,
         seed: u64,
     ) -> Option<(Grid, Report)> {
         let mut rng = Rng(seed ^ 0x6d61_7073);
         let mut best: Option<(Grid, Report)> = None;
-        for attempt in 0..6 {
+        for attempt in 0..tries.max(1) as usize {
             let temp = 0.85 + 0.05 * attempt as f32;
             let Ok(raw) = self.sample_raw(view, style, temp, &mut rng) else {
                 return None;

@@ -429,9 +429,11 @@ impl App {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
+        // The quality slider is also how hard the sub-models iterate.
+        let effort = gm_gamemodel::Effort::tier(self.quality);
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let made = model.make(&prompt, seed);
+            let made = model.make_with(&prompt, seed, effort);
             let _ = tx.send((made, t0.elapsed().as_secs_f32()));
         });
         self.game_job = Some((usize::MAX, rx));

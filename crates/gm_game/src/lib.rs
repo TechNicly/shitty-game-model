@@ -7,6 +7,7 @@
 //! - [`library`]: reading games and maps from `library/`.
 
 pub mod bot;
+pub mod check;
 pub mod lang;
 pub mod library;
 pub mod maze;

@@ -298,6 +298,46 @@ pub struct Made {
     pub map: Option<Map>,
 }
 
+/// How hard to try: how many times each sub-model may generate and be checked before the best
+/// attempt is kept. The quality slider sets it, so "shitty" iterates once and "best" keeps going.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Effort {
+    /// Game-model attempts (each one parsed, then story-checked).
+    pub game_tries: u32,
+    /// Map-model draws (each one reach-checked and repaired).
+    pub map_tries: u32,
+}
+
+impl Effort {
+    /// Effort for a quality tier, 0 (shitty) to 3 (best).
+    pub fn tier(q: u8) -> Self {
+        match q {
+            0 => Self {
+                game_tries: 1,
+                map_tries: 1,
+            },
+            1 => Self {
+                game_tries: 2,
+                map_tries: 2,
+            },
+            2 => Self {
+                game_tries: 4,
+                map_tries: 6,
+            },
+            _ => Self {
+                game_tries: 8,
+                map_tries: 10,
+            },
+        }
+    }
+}
+
+impl Default for Effort {
+    fn default() -> Self {
+        Self::tier(2)
+    }
+}
+
 /// Prompt words that ask for a level to move through, so the game gets a drawn map.
 const MAP_WORDS: &[&str] = &[
     "level",
@@ -399,6 +439,14 @@ impl GameModel {
 
     /// Writes a game for `prompt`. `seed` makes it random; the prompt makes it specific.
     pub fn make(&self, prompt: &str, seed: u64) -> Made {
+        self.make_with(prompt, seed, Effort::default())
+    }
+
+    /// Writes a game, trying up to `effort` times per sub-model. Each game the model writes is
+    /// story-checked (quests start and finish, the win is reachable); one that fails is fed
+    /// back as a note and the model tries again. The first that passes is kept, else the
+    /// least broken.
+    pub fn make_with(&self, prompt: &str, seed: u64, effort: Effort) -> Made {
         let reading = read_prompt(prompt, &|t| self.knows_tag(t));
         let base = self.scale.depth(&reading.tags);
         let idx = (base as i32 + reading.size.clamp(-2, 2)).clamp(0, 3) as usize;
@@ -407,15 +455,36 @@ impl GameModel {
         let mut rng = Rng(seed ^ 0x6a09_e667_f3bc_c908);
         let mut game = None;
         if let Some(t) = &self.trained {
-            for attempt in 0..4 {
+            let mut best: Option<(usize, Game)> = None;
+            for attempt in 0..effort.game_tries.max(1) as u64 {
                 match write(t, &reading.tags, depth, seed.wrapping_add(attempt * 7919)) {
                     Ok(g) => {
-                        game = Some(g);
-                        break;
+                        let story = gm_game::check::story(&g);
+                        if story.ok() {
+                            notes.push(format!(
+                                "attempt {}: story checks out ({} of {} quests finishable, {} of {} npcs talk)",
+                                attempt + 1,
+                                story.quests_ok,
+                                story.quests,
+                                story.npcs_talk,
+                                story.npcs
+                            ));
+                            best = Some((0, g));
+                            break;
+                        }
+                        notes.push(format!(
+                            "attempt {}: story check failed: {}",
+                            attempt + 1,
+                            story.broken.join("; ")
+                        ));
+                        if best.as_ref().map_or(true, |(n, _)| story.broken.len() < *n) {
+                            best = Some((story.broken.len(), g));
+                        }
                     }
                     Err(e) => notes.push(format!("attempt {}: {e}", attempt + 1)),
                 }
             }
+            game = best.map(|(_, g)| g);
         } else {
             notes.push("no trained game model yet; run training first".into());
         }
@@ -437,7 +506,7 @@ impl GameModel {
             game.world.terrain = Terrain::Maze;
             notes.push("the prompt asks for a level, so it's played on a drawn map".into());
         }
-        let map = self.draw_map(&game, seed, &mut notes);
+        let map = self.draw_map(&game, seed, effort.map_tries, &mut notes);
         let (closest, novelty) = self.closest(&game);
         Made {
             game,
@@ -453,7 +522,13 @@ impl GameModel {
 
     /// A map for a game played on one, drawn by the map model and bound to the game's kinds.
     /// Without a map model the engine carves a maze instead.
-    pub fn draw_map(&self, game: &Game, seed: u64, notes: &mut Vec<String>) -> Option<Map> {
+    pub fn draw_map(
+        &self,
+        game: &Game,
+        seed: u64,
+        tries: u32,
+        notes: &mut Vec<String>,
+    ) -> Option<Map> {
         if game.world.terrain != Terrain::Maze {
             return None;
         }
@@ -466,7 +541,7 @@ impl GameModel {
         // Jump reach from the same law the physics runs, at this game's gravity and speed.
         let g = gm_game::play::gravity_of(game.world.gravity);
         let jump = gm_laws::jump::reach_cells(g, game.player.speed as f64, gm_game::maze::CELL);
-        let (grid, rep) = m.make(view, style, jump, seed)?;
+        let (grid, rep) = m.make(view, style, jump, tries, seed)?;
         notes.push(format!(
             "map drawn by the map model ({} view, {style} style) in {:.1}s, {} tr{}: {} of {} open cells reachable, goal {}",
             view.word(),

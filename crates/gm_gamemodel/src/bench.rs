@@ -111,6 +111,10 @@ pub struct Row {
     pub specific: bool,
     pub new: bool,
     pub depth_fits: bool,
+    /// The story checker: quests start and finish, npcs answer, the win is reachable.
+    pub story: bool,
+    /// The game is played on a map the map model drew.
+    pub on_map: bool,
     pub bot: String,
 }
 
@@ -123,6 +127,7 @@ impl Row {
             && self.specific
             && self.new
             && self.depth_fits
+            && self.story
     }
 }
 
@@ -205,6 +210,8 @@ pub fn run(model: &GameModel, n: usize, seed: u64, mut each: impl FnMut(&Row)) -
             specific,
             new: made.novelty >= 0.15,
             depth_fits,
+            story: gm_game::check::story(g).ok(),
+            on_map: made.map.is_some(),
             bot: match bot {
                 Some((o, s, q)) => format!("{o:?} in {s:.0}s, {q} quests"),
                 None => "crashed".into(),
@@ -223,7 +230,7 @@ pub fn report(rows: &[Row], header: &str) -> String {
     let rate = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count() as f64 / n * 100.0;
     let mut s = format!("{header}\n\n");
     s.push_str(&format!(
-        "| check | rate |\n|---|---|\n| **pass (all checks)** | **{:.0}%** |\n| written by the model | {:.0}% |\n| runs | {:.0}% |\n| bot can win | {:.0}% |\n| can be lost | {:.0}% |\n| uses the prompt's words | {:.0}% |\n| new (not a library copy) | {:.0}% |\n| depth fits | {:.0}% |\n\n",
+        "| check | rate |\n|---|---|\n| **pass (all checks)** | **{:.0}%** |\n| written by the model | {:.0}% |\n| runs | {:.0}% |\n| bot can win | {:.0}% |\n| can be lost | {:.0}% |\n| uses the prompt's words | {:.0}% |\n| new (not a library copy) | {:.0}% |\n| depth fits | {:.0}% |\n| story checks out | {:.0}% |\n| played on a drawn map | {:.0}% |\n\n",
         rate(&|r| r.pass()),
         rate(&|r| r.by_model),
         rate(&|r| r.runs),
@@ -232,18 +239,21 @@ pub fn report(rows: &[Row], header: &str) -> String {
         rate(&|r| r.specific),
         rate(&|r| r.new),
         rate(&|r| r.depth_fits),
+        rate(&|r| r.story),
+        rate(&|r| r.on_map),
     ));
-    s.push_str("| prompt | depth | things | closest library game | novelty | bot | pass |\n|---|---|---|---|---|---|---|\n");
+    s.push_str("| prompt | depth | things | map | closest library game | novelty | bot | pass |\n|---|---|---|---|---|---|---|---|\n");
     for r in rows {
         let g = &r.made.game;
         let things: Vec<String> = (0..g.kinds.len())
             .map(|k| format!("{} ({})", g.name_of(k), g.kinds[k].role.word()))
             .collect();
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {:.2} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {:.2} | {} | {} |\n",
             r.prompt,
             r.made.depth.word(),
             things.join(", "),
+            if r.on_map { "drawn" } else { "-" },
             r.made.closest,
             r.made.novelty,
             r.bot,

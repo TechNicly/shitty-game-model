@@ -89,6 +89,7 @@ fn main() {
                     view,
                     &style,
                     gm_laws::jump::reach_cells(9.8, 9.0, 8.0),
+                    6,
                     seed + i,
                 ) {
                     Some((g, r)) => {
