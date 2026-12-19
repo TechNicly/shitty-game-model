@@ -1,5 +1,7 @@
 # Next steps after the starter
 
+> For the honest, current status against the whole plan and the milestones ahead, see [ROADMAP.md](ROADMAP.md) (also as `shitty-game-model-roadmap.pdf`). This page is the older prompt-by-prompt list.
+
 The starter already covers part of the plan. Prompt numbers match `docs/gemini-prompts.txt`.
 
 | Prompt | Status |
