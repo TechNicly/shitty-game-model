@@ -216,9 +216,23 @@ impl Game {
 
     /// The structure as model tokens (no text).
     pub fn tokens(&self) -> Vec<String> {
+        self.statements().concat()
+    }
+
+    /// The structure, one statement per entry.
+    pub fn statements(&self) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = vec![vec!["game".into()]];
         let mut t: Vec<String> = Vec::new();
-        let mut push = |s: &str| t.push(s.to_string());
-        push("game");
+        macro_rules! push {
+            ($x:expr) => {
+                t.push(($x).to_string())
+            };
+        }
+        macro_rules! done {
+            () => {
+                out.push(std::mem::take(&mut t))
+            };
+        }
         let w = &self.world;
         for s in [
             "world",
@@ -227,63 +241,69 @@ impl Game {
             w.gravity.word(),
             w.pace.word(),
         ] {
-            push(s);
+            push!(s);
         }
         let p = &self.player;
-        push("player");
-        push(p.motion.word());
-        push("lives");
-        push(&p.lives.to_string());
-        push("speed");
-        push(&p.speed.to_string());
+        push!("player");
+        push!(p.motion.word());
+        push!("lives");
+        push!(&p.lives.to_string());
+        push!("speed");
+        push!(&p.speed.to_string());
+        done!();
         if let Some(tr) = self.trail {
-            push("trail");
-            push(if tr.deadly { "deadly" } else { "safe" });
-            push(&tr.start.to_string());
+            push!("trail");
+            push!(if tr.deadly { "deadly" } else { "safe" });
+            push!(&tr.start.to_string());
+            done!();
         }
         for (i, k) in self.kinds.iter().enumerate() {
-            push("kind");
-            push(&format!("k{i}"));
+            push!("kind");
+            push!(&format!("k{i}"));
             for s in [
                 k.role.word(),
                 k.shape.word(),
                 k.size.word(),
                 k.motion.word(),
             ] {
-                push(s);
+                push!(s);
             }
-            push("speed");
-            push(&k.speed.to_string());
-            push("count");
-            push(&k.count.to_string());
-            push("place");
-            push(k.place.word());
+            push!("speed");
+            push!(&k.speed.to_string());
+            push!("count");
+            push!(&k.count.to_string());
+            push!("place");
+            push!(k.place.word());
+            done!();
         }
         for (i, q) in self.quests.iter().enumerate() {
-            push("quest");
-            push(&format!("q{i}"));
-            push(q.goal.word());
-            push(&format!("k{}", q.target));
-            push("count");
-            push(&q.count.to_string());
-            push("giver");
-            push(&format!("k{}", q.giver));
+            push!("quest");
+            push!(&format!("q{i}"));
+            push!(q.goal.word());
+            push!(&format!("k{}", q.target));
+            push!("count");
+            push!(&q.count.to_string());
+            push!("giver");
+            push!(&format!("k{}", q.giver));
+            done!();
         }
         for r in &self.rules {
-            push("on");
+            push!("on");
             for s in event_tokens(&r.event) {
-                push(&s);
+                push!(&s);
             }
-            push("do");
+            push!("do");
             for e in &r.effects {
                 for s in effect_tokens(e) {
-                    push(&s);
+                    push!(&s);
                 }
             }
-            push(";");
+            push!(";");
+            done!();
         }
-        push("end");
-        t
+        push!("end");
+        done!();
+        out
     }
 
     /// The game as a library file.
@@ -299,20 +319,10 @@ impl Game {
             let _ = writeln!(out, "map {m}");
         }
         // One statement per line.
-        let toks = self.tokens();
-        let mut line = String::new();
-        let breaks = ["world", "player", "trail", "kind", "quest", "on", "end"];
-        for t in toks {
-            if breaks.contains(&t.as_str()) && !line.is_empty() {
-                out.push_str(line.trim_end());
-                out.push('\n');
-                line.clear();
-            }
-            line.push_str(&t);
-            line.push(' ');
+        for st in self.statements() {
+            out.push_str(&st.join(" "));
+            out.push('\n');
         }
-        out.push_str(line.trim_end());
-        out.push('\n');
         for (k, n) in self.names.iter().enumerate() {
             if let Some(n) = n {
                 let _ = writeln!(out, "name k{k} \"{}\"", clean_text(n));
@@ -584,7 +594,14 @@ impl<'a> Reader<'a> {
             pace: self.pick(Pace::ALL, Pace::word, Pace::from_word)?,
         };
         self.word("player")?;
-        let motion = self.pick(PMove::ALL, PMove::word, PMove::from_word)?;
+        // How you move has to fit the world: side views are platformers, no gravity means
+        // flying, otherwise walk or fly.
+        let moves: &[PMove] = match (world.dims, world.gravity) {
+            (Dims::Two, _) => &[PMove::Platform],
+            (_, Gravity::Zero) => &[PMove::Fly],
+            _ => &[PMove::Walk, PMove::Fly],
+        };
+        let motion = self.pick(moves, PMove::word, PMove::from_word)?;
         self.word("lives")?;
         let lives = self.num(1, 10)?;
         self.word("speed")?;

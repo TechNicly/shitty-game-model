@@ -462,6 +462,27 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
             labels.push((d, at + DVec3::Z * (ACTOR_RADIUS + 1.0), &a.kind));
         }
     }
+    // A game's things: boxes sized to each thing, walls included.
+    for t in scene.things {
+        let at = t.at - me;
+        if at.length() > 400.0 {
+            continue;
+        }
+        let k = t.radius / A;
+        let verts: Vec<DVec3> = BOX_VERTS.iter().map(|v| *v * k).collect();
+        let edge = Color32::from_rgb(
+            t.color[0].saturating_add(40),
+            t.color[1].saturating_add(40),
+            t.color[2].saturating_add(40),
+        );
+        frame.mesh(&verts, &BOX_TRIS, at, DQuat::IDENTITY, t.color, edge);
+        if let Some(name) = &t.label {
+            let d = at.length();
+            if d < 160.0 {
+                labels.push((d, at + DVec3::Z * (t.radius + 1.0), name.as_str()));
+            }
+        }
+    }
     labels.sort_by(|a, b| a.0.total_cmp(&b.0));
     labels.truncate(24);
     for other in scene.others {

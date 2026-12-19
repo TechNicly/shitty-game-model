@@ -57,6 +57,10 @@ pub struct World {
     spawned: u64,
     /// The player asked to fly: gravity doesn't pull their ship, and they get flight controls.
     pub fly: bool,
+    /// A game being played here, if any.
+    pub game: Option<GameRun>,
+    /// Talk and fire presses waiting for the next tick.
+    game_input: gm_game::Input,
     pub visitors: BTreeMap<u32, RemoteShip>,
     pub violations: HashMap<Violation, u64>,
 }
@@ -70,6 +74,17 @@ pub struct WorldState {
     ship: Body,
     actors: Vec<Actor>,
     fly: bool,
+    game: Option<GameRun>,
+}
+
+/// A game program running in a world.
+#[derive(Clone)]
+pub struct GameRun {
+    pub play: gm_game::Play,
+    /// The program as written, for playing again and saving.
+    pub source: gm_game::Game,
+    pub map: Option<gm_game::maze::Map>,
+    pub seed: u64,
 }
 
 /// What changed when a spec was applied.
@@ -151,6 +166,8 @@ fn new_world(name: &str, net_id: u32, spec: WorldSpec, ranges: LawRanges) -> Wor
         actors: Vec::new(),
         spawned: 0,
         fly: false,
+        game: None,
+        game_input: gm_game::Input::default(),
         spec,
         custom: false,
         laws,
@@ -159,6 +176,16 @@ fn new_world(name: &str, net_id: u32, spec: WorldSpec, ranges: LawRanges) -> Wor
         content,
         visitors: BTreeMap::new(),
         violations: HashMap::new(),
+    }
+}
+
+/// The ship as a game sees it.
+pub fn player_view(ship: &Body) -> gm_game::PlayerView {
+    let o = ship.pos.offset_from(&WorldPos::ORIGIN);
+    gm_game::PlayerView {
+        pos: DVec3::from_array(o),
+        vel: ship.vel,
+        facing: ship.forward(),
     }
 }
 
@@ -182,7 +209,7 @@ fn advance(
     radius: f64,
     laws: &Laws,
     limits: &HardLimits,
-    content: &Content,
+    content: &dyn gm_physics::Collider,
     violations: &mut HashMap<Violation, u64>,
     dt: f64,
 ) {
@@ -364,6 +391,7 @@ impl Universe {
             ship: w.ship,
             actors: w.actors.clone(),
             fly: w.fly,
+            game: w.game.clone(),
         })
     }
 
@@ -376,6 +404,64 @@ impl Universe {
             w.ship = state.ship;
             w.actors = state.actors;
             w.fly = state.fly;
+            w.game = state.game;
+        }
+    }
+
+    /// Starts a game in a world whose spec has already been set for it: the ship goes to the
+    /// game's start and the game's things appear.
+    pub fn start_game(
+        &mut self,
+        id: WorldId,
+        source: gm_game::Game,
+        map: Option<gm_game::maze::Map>,
+        seed: u64,
+    ) {
+        let Some(w) = self.worlds.get_mut(&id) else {
+            return;
+        };
+        w.actors.clear();
+        w.ship = home_ship(&w.content);
+        let ground = gm_game::play::ContentGround {
+            content: &w.content,
+            laws: &w.laws,
+        };
+        let me = player_view(&w.ship);
+        let play = gm_game::Play::new(source.clone(), &me, &ground, map.clone(), seed, SHIP_RADIUS);
+        if let Ok(p) = WorldPos::from_metres(play.start.to_array()) {
+            w.ship = Body::at(p);
+        }
+        w.fly = source.player.motion == gm_game::lang::PMove::Fly
+            && source.world.gravity != gm_game::lang::Gravity::Zero;
+        w.game = Some(GameRun {
+            play,
+            source,
+            map,
+            seed,
+        });
+    }
+
+    /// Plays the current game again from the start.
+    pub fn restart_game(&mut self, id: WorldId) {
+        let Some(run) = self.worlds.get(&id).and_then(|w| w.game.clone()) else {
+            return;
+        };
+        self.start_game(id, run.source, run.map, run.seed.wrapping_add(1));
+    }
+
+    /// Stops playing; the world stays.
+    pub fn stop_game(&mut self, id: WorldId) {
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.game = None;
+            w.fly = false;
+        }
+    }
+
+    /// Talk and fire presses for the game, used on the next tick.
+    pub fn game_input(&mut self, id: WorldId, input: gm_game::Input) {
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.game_input.fire |= input.fire;
+            w.game_input.interact |= input.interact;
         }
     }
 
@@ -410,16 +496,51 @@ impl Universe {
                 if w.fly {
                     own_laws.gravity_mode = gm_laws::GravityMode::Off;
                 }
-                advance(
-                    &mut w.ship,
-                    Some(own),
-                    SHIP_RADIUS,
-                    &own_laws,
-                    &limits,
-                    &content,
-                    &mut w.violations,
-                    dt,
-                );
+                // In a game, the game sets how fast you go and its walls are solid.
+                let walls = w.game.as_ref().map(|g| g.play.walls());
+                if let Some(g) = &w.game {
+                    own_laws.speed_limit = g.source.player.speed as f64 * g.play.speed_mul;
+                }
+                match &walls {
+                    Some(walls) => advance(
+                        &mut w.ship,
+                        Some(own),
+                        SHIP_RADIUS,
+                        &own_laws,
+                        &limits,
+                        &gm_game::play::Both(&*content, walls),
+                        &mut w.violations,
+                        dt,
+                    ),
+                    None => advance(
+                        &mut w.ship,
+                        Some(own),
+                        SHIP_RADIUS,
+                        &own_laws,
+                        &limits,
+                        &*content,
+                        &mut w.violations,
+                        dt,
+                    ),
+                }
+                if let Some(g) = &mut w.game {
+                    let input = std::mem::take(&mut w.game_input);
+                    let mut me = player_view(&w.ship);
+                    let before = me;
+                    let ground = gm_game::play::ContentGround {
+                        content: &content,
+                        laws: &laws,
+                    };
+                    g.play.step(&mut me, input, &ground, dt);
+                    if me.pos != before.pos {
+                        if let Ok(p) = WorldPos::from_metres(me.pos.to_array()) {
+                            w.ship.pos = p;
+                        }
+                    }
+                    if me.vel != before.vel {
+                        w.ship.vel = me.vel;
+                    }
+                }
             }
             for v in w.visitors.values_mut() {
                 advance(
@@ -428,7 +549,7 @@ impl Universe {
                     SHIP_RADIUS,
                     &laws,
                     &limits,
-                    &content,
+                    &*content,
                     &mut w.violations,
                     dt,
                 );
@@ -440,7 +561,7 @@ impl Universe {
                     PROP_RADIUS,
                     &laws,
                     &limits,
-                    &content,
+                    &*content,
                     &mut w.violations,
                     dt,
                 );
@@ -453,7 +574,7 @@ impl Universe {
                     ACTOR_RADIUS,
                     &laws,
                     &limits,
-                    &content,
+                    &*content,
                     &mut w.violations,
                     dt,
                 );
@@ -733,6 +854,60 @@ mod tests {
         u.teleport(root, Place::Up(50.0)).unwrap();
         u.apply_spec(root, spec("empty deep space"));
         assert!(u.teleport(root, Place::Ground).is_err());
+    }
+
+    fn library_game(name: &str) -> gm_game::Game {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../library/games")
+            .join(format!("{name}.game"));
+        gm_game::parse_text(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn library_games_run_inside_real_worlds() {
+        for name in ["ghost-maze", "wasteland", "jumper"] {
+            let g = library_game(name);
+            let mut u = Universe::new();
+            let root = u.root();
+            let design = gm_game::play::world_design(&g.world);
+            u.apply_spec(root, spec(&design));
+            u.start_game(root, g.clone(), None, 5);
+            let things = u
+                .world(root)
+                .unwrap()
+                .game
+                .as_ref()
+                .unwrap()
+                .play
+                .ents
+                .len();
+            assert!(things > 0, "{name}: nothing spawned");
+            let walk = Controls {
+                thrust: 1.0,
+                ..Default::default()
+            };
+            for _ in 0..600 {
+                u.tick(root, &walk, DT);
+            }
+            let w = u.world(root).unwrap();
+            let run = w.game.as_ref().unwrap();
+            assert!(run.play.time > 9.0, "{name}: game clock didn't run");
+            let o = w.ship.pos.offset_from(&WorldPos::ORIGIN);
+            let up = if g.world.dims == gm_game::lang::Dims::Two {
+                o[1]
+            } else {
+                o[2]
+            };
+            assert!(up > -1.0, "{name}: fell through the floor ({up:.1})");
+            // Walls are solid: a maze run never ends up inside a wall cell.
+            for c in &run.play.walls {
+                let d = DVec3::new(o[0] - c.x, o[1] - c.y, 0.0);
+                assert!(
+                    d.x.abs() > gm_game::maze::CELL / 2.0 || d.y.abs() > gm_game::maze::CELL / 2.0,
+                    "{name}: inside a wall"
+                );
+            }
+        }
     }
 
     #[test]

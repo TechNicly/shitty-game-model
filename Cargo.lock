@@ -1781,6 +1781,8 @@ dependencies = [
  "gilrs",
  "glam",
  "gm_core",
+ "gm_game",
+ "gm_gamemodel",
  "gm_governor",
  "gm_infer",
  "gm_laws",
@@ -1810,6 +1812,9 @@ dependencies = [
 name = "gm_gamemodel"
 version = "0.1.0"
 dependencies = [
+ "candle-core",
+ "candle-nn",
+ "glam",
  "gm_game",
 ]
 

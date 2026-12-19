@@ -16,6 +16,8 @@ gm_physics.workspace = true
 gm_net.workspace = true
 gm_worldgen.workspace = true
 gm_model.workspace = true
+gm_game.workspace = true
+gm_gamemodel.workspace = true
 # Controllers: Xbox, PlayStation, Switch Pro and generic gamepads.
 gilrs = "0.11"
 gm_infer = { workspace = true, optional = true }

@@ -14,6 +14,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actors;
+mod game_ui;
 mod llm;
 mod multiplayer;
 mod pad;
@@ -35,7 +36,7 @@ const THINKING: &str = "the local model is reading the world part...";
 use gm_worldgen::stream::{Quality, Streamer, TIERS};
 use gm_worldgen::{Content, Face, Kind};
 use multiplayer::Multiplayer;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use universe::{Universe, WorldId};
 
@@ -51,6 +52,8 @@ pub struct Scene<'a> {
     pub others: &'a [ShipView],
     pub props: &'a [Body],
     pub actors: &'a [actors::Actor],
+    /// A game's things, walls and trail.
+    pub things: &'a [game_ui::Thing],
     pub content: &'a Content,
     /// Streamed chunk meshes around the ship (3D).
     pub chunks: &'a [Arc<Vec<Face>>],
@@ -113,6 +116,40 @@ struct App {
     pads: pad::Pads,
     /// The controller in use, if any, for the on-screen help.
     pad_name: Option<String>,
+    /// The game model, loaded from the library at start.
+    gamemodel: Option<Arc<gm_gamemodel::GameModel>>,
+    /// A game being written in the background: the log line to fill in, and the result.
+    game_job: Option<(usize, mpsc::Receiver<(gm_gamemodel::Made, f32)>)>,
+    /// How the current game was made, for the panel.
+    game_info: Option<GameInfo>,
+    /// Retraining the game model in a separate low-priority process.
+    trainer: Option<(std::process::Child, Instant)>,
+    /// Controller face buttons last frame, for presses.
+    pad_was: (bool, bool, bool),
+}
+
+/// How a game was made.
+struct GameInfo {
+    prompt: String,
+    by_model: bool,
+    depth: String,
+    closest: String,
+    novelty: f64,
+    seconds: f32,
+    saved: Option<String>,
+}
+
+const WRITING: &str = "the game model is writing a game...";
+
+/// A seed for placing a made game's things.
+fn spec_seed(made: &gm_gamemodel::Made) -> u64 {
+    made.game
+        .tokens()
+        .iter()
+        .fold(1469598103934665603u64, |h, t| {
+            t.bytes()
+                .fold(h, |h, b| (h ^ b as u64).wrapping_mul(1099511628211))
+        })
 }
 
 /// Reads the keyboard into controls for a world with the given dimensions.
@@ -194,6 +231,12 @@ impl App {
             stream: None,
             pads: pad::Pads::new(),
             pad_name: None,
+            gamemodel: gm_game::library::find_dir()
+                .map(|d| Arc::new(gm_gamemodel::GameModel::load(&d))),
+            game_job: None,
+            game_info: None,
+            trainer: None,
+            pad_was: (false, false, false),
             quality: 2,
             toast: Some((
                 "welcome! type anything in the box on the right: a world, things to add, or where to go"
@@ -313,6 +356,11 @@ impl App {
         let reply = said.join(" · ");
         self.say(reply.clone());
         self.log.push((text, reply));
+        if let Some(job) = &mut self.game_job {
+            if job.0 == usize::MAX {
+                job.0 = self.log.len() - 1;
+            }
+        }
         if self.log.len() > 50 {
             self.log.remove(0);
             self.pending = self.pending.and_then(|i| i.checked_sub(1));
@@ -363,10 +411,249 @@ impl App {
                 self.universe.reset_world(id);
                 "reset: you're back at the start".into()
             }
-            Action::Game(_) => {
-                "whole games come from the game model, which is being built right now; nothing changed yet".into()
-            }
+            Action::Game(text) => self.write_game(text),
             Action::Unsupported(why) => why.clone(),
+        }
+    }
+
+    /// Starts the game model writing a game on a background thread.
+    fn write_game(&mut self, prompt: &str) -> String {
+        let Some(model) = self.gamemodel.clone() else {
+            return "the game model can't find its library folder (library/games)".into();
+        };
+        if self.game_job.is_some() {
+            return "the game model is still writing the last one".into();
+        }
+        let (tx, rx) = mpsc::channel();
+        let prompt = prompt.to_string();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let made = model.make(&prompt, seed);
+            let _ = tx.send((made, t0.elapsed().as_secs_f32()));
+        });
+        self.game_job = Some((usize::MAX, rx));
+        WRITING.into()
+    }
+
+    /// Picks up a finished game and starts it.
+    fn take_game(&mut self) {
+        let Some((line, rx)) = &self.game_job else {
+            return;
+        };
+        let Ok((made, secs)) = rx.try_recv() else {
+            return;
+        };
+        let line = *line;
+        self.game_job = None;
+        let g = made.game.clone();
+        let design = gm_game::play::world_design(&g.world);
+        let mut spec = gm_model::apply(&WorldSpec::default(), &self.model.interpret(&design));
+        spec.recipe.seed = (made.novelty * 1e6) as u32 ^ secs.to_bits();
+        self.set_spec(spec, format!("made \"{}\"", g.title));
+        let map = self.gamemodel.as_ref().and_then(|m| m.library.map_for(&g));
+        self.universe
+            .start_game(self.selected, g.clone(), map, spec_seed(&made));
+        let objective = self
+            .universe
+            .world(self.selected)
+            .and_then(|w| w.game.as_ref())
+            .map(|r| r.play.objective())
+            .unwrap_or_default();
+        let how = if made.by_model {
+            format!(
+                "written by the game model in {secs:.1}s · depth {} · closest library game: {} ({:.0}% different)",
+                made.depth.word(),
+                made.closest,
+                made.novelty * 100.0
+            )
+        } else {
+            "the game model isn't trained yet, so this is a library game, mutated".to_string()
+        };
+        let reply = format!("made \"{}\". goal: {objective}. {how}", g.title);
+        if let Some((_, r)) = self.log.get_mut(line) {
+            *r = r.replacen(WRITING, &reply, 1);
+        }
+        self.say(reply);
+        self.game_info = Some(GameInfo {
+            prompt: self.log.get(line).map(|l| l.0.clone()).unwrap_or_default(),
+            by_model: made.by_model,
+            depth: made.depth.word().into(),
+            closest: made.closest.clone(),
+            novelty: made.novelty,
+            seconds: secs,
+            saved: None,
+        });
+    }
+
+    /// The game section of the panel: how it was made, play again, stop, save, the code.
+    fn game_panel(&mut self, ui: &mut egui::Ui) {
+        let run = self
+            .universe
+            .world(self.selected)
+            .and_then(|w| w.game.clone());
+        if let Some(run) = run {
+            ui.separator();
+            ui.label(RichText::new(format!("game: {}", run.source.title)).strong());
+            if let Some(info) = &self.game_info {
+                let how = if info.by_model {
+                    format!(
+                        "written by the local game model in {:.1}s · depth {} · closest library game \"{}\", {:.0}% different",
+                        info.seconds,
+                        info.depth,
+                        info.closest,
+                        info.novelty * 100.0
+                    )
+                } else {
+                    "not trained yet: a library game, mutated".into()
+                };
+                ui.small(format!("you asked: \"{}\"", info.prompt));
+                ui.small(how);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("play again").clicked() {
+                    self.universe.restart_game(self.selected);
+                }
+                if ui.button("stop game").clicked() {
+                    self.universe.stop_game(self.selected);
+                }
+                if ui
+                    .button("save to library")
+                    .on_hover_text("adds it to library/games so the game model learns from it next time it's trained")
+                    .clicked()
+                {
+                    self.save_game(&run.source);
+                }
+            });
+            if let Some(saved) = self.game_info.as_ref().and_then(|i| i.saved.clone()) {
+                ui.small(format!("saved as {saved}"));
+            }
+            egui::CollapsingHeader::new("the code")
+                .id_salt("game-code")
+                .show(ui, |ui| {
+                    ui.small("the program the model wrote; the engine runs exactly this");
+                    let mut text = run.source.to_text();
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .id_salt("game-code-scroll")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
+                });
+        }
+        self.trainer_panel(ui);
+    }
+
+    fn save_game(&mut self, g: &gm_game::Game) {
+        let Some(dir) = gm_game::library::find_dir() else {
+            self.say("can't find the library folder");
+            return;
+        };
+        let mut lib = gm_game::library::Library {
+            dir,
+            ..Default::default()
+        };
+        match lib.save(g) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.say(format!(
+                    "saved {name} to the library; retrain the game model to learn from it"
+                ));
+                if let Some(info) = &mut self.game_info {
+                    info.saved = Some(name);
+                }
+            }
+            Err(e) => self.say(format!("couldn't save: {e}")),
+        }
+    }
+
+    /// Retraining: runs the game model's trainer as a separate low-priority program.
+    fn trainer_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(model) = self.gamemodel.clone() else {
+            return;
+        };
+        ui.separator();
+        ui.label(RichText::new("game model").strong());
+        let lib = &model.library;
+        ui.small(format!(
+            "{} games and {} maps in the library · {}",
+            lib.games.len(),
+            lib.maps.len(),
+            if model.ready() {
+                "trained"
+            } else {
+                "not trained yet"
+            }
+        ));
+        if let Some((child, started)) = &mut self.trainer {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let ok = status.success();
+                    self.trainer = None;
+                    if ok {
+                        if let Some(d) = gm_game::library::find_dir() {
+                            self.gamemodel = Some(Arc::new(gm_gamemodel::GameModel::load(&d)));
+                        }
+                        self.say("the game model finished training and reloaded");
+                    } else {
+                        self.say("training stopped with an error");
+                    }
+                }
+                _ => {
+                    ui.small(format!(
+                        "training on this pc... {:.0} min so far (it runs at low priority)",
+                        started.elapsed().as_secs_f32() / 60.0
+                    ));
+                }
+            }
+        } else if ui
+            .button("retrain on the library")
+            .on_hover_text("about 15 minutes at low priority; the game keeps running")
+            .clicked()
+        {
+            self.start_trainer();
+        }
+    }
+
+    fn start_trainer(&mut self) {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("gm_gamemodel.exe")))
+            .filter(|p| p.exists());
+        let Some(exe) = exe else {
+            self.say("the trainer (gm_gamemodel.exe) isn't next to the game; build it with cargo build --release -p gm_gamemodel");
+            return;
+        };
+        let dir = gm_game::library::find_dir()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_default();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["train", "8", "80"])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Below normal priority, no console window.
+            cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                self.trainer = Some((child, Instant::now()));
+                self.say("training the game model on the library at low priority...");
+            }
+            Err(e) => self.say(format!("couldn't start training: {e}")),
         }
     }
 
@@ -477,6 +764,7 @@ impl App {
 
     fn simulate(&mut self, ctx: &egui::Context) {
         self.take_llm_result();
+        self.take_game();
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_frame).as_nanos() as u64;
         self.last_frame = now;
@@ -495,6 +783,44 @@ impl App {
         };
         let pad = self.pads.read();
         self.pad_name = pad.as_ref().map(|(name, _)| name.clone());
+        // Game buttons: E or T talks, F fires, R plays again; X, Y and Start on a controller.
+        let (talk, fire, again) = if typing {
+            (false, false, false)
+        } else {
+            ctx.input(|i| {
+                (
+                    i.key_pressed(Key::E) || i.key_pressed(Key::T),
+                    i.key_pressed(Key::F),
+                    i.key_pressed(Key::R),
+                )
+            })
+        };
+        let now_pad = pad
+            .as_ref()
+            .map_or((false, false, false), |(_, s)| (s.west, s.north, s.start));
+        let pressed = |now: bool, was: bool| now && !was;
+        let talk = talk || pressed(now_pad.0, self.pad_was.0);
+        let fire = fire || pressed(now_pad.1, self.pad_was.1);
+        let again = again || pressed(now_pad.2, self.pad_was.2);
+        self.pad_was = now_pad;
+        if !visiting {
+            self.universe.game_input(
+                self.selected,
+                gm_game::Input {
+                    fire,
+                    interact: talk,
+                    jump: false,
+                },
+            );
+            let over = self
+                .universe
+                .world(self.selected)
+                .and_then(|w| w.game.as_ref())
+                .is_some_and(|g| g.play.outcome != gm_game::Outcome::Playing);
+            if again && over {
+                self.universe.restart_game(self.selected);
+            }
+        }
         let controls = match pad {
             Some((_, state)) => pad::merge(keys, pad::controls(&state, scheme)),
             None => keys,
@@ -607,6 +933,10 @@ impl App {
         let current = world.spec.clone();
         let custom = world.custom;
         ui.label(RichText::new(current.summary()).strong());
+        self.game_panel(ui);
+        if self.universe.world(self.selected).is_none() {
+            return;
+        }
 
         // The conversation: what you asked and what happened, newest at the bottom.
         if self.log.is_empty() {
@@ -962,6 +1292,7 @@ impl App {
                 others: &remote.others,
                 props: &[],
                 actors: &[],
+                things: &[],
                 content: &remote.content,
                 chunks: &chunks,
                 ground: remote.snapshot.ground,
@@ -984,11 +1315,13 @@ impl App {
                 })
                 .collect();
             let chunks = self.stream.as_ref().map(|s| s.chunks()).unwrap_or_default();
+            let things = world.game.as_ref().map(game_ui::things).unwrap_or_default();
             let scene = Scene {
                 ship: &world.ship,
                 others: &others,
                 props: &world.props,
                 actors: &world.actors,
+                things: &things,
                 content: &world.content,
                 chunks: &chunks,
                 ground: world.laws.ground,
@@ -1003,6 +1336,14 @@ impl App {
                 line.push_str(&format!(" · hosting: {} visitor(s) here", others.len()));
             }
             self.draw_scene(&painter, rect, world.laws.dimensions, &scene, &title, &line);
+            if let Some(run) = &world.game {
+                let me = universe::player_view(&world.ship).pos;
+                let near = run
+                    .play
+                    .npc_in_range(me)
+                    .map(|i| run.play.game.name_of(run.play.ents[i].kind));
+                game_ui::hud(&painter, rect, run, near);
+            }
         }
 
         // A short message about whatever just changed.

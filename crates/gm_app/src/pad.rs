@@ -24,6 +24,12 @@ pub struct PadState {
     pub east: bool,
     pub lb: bool,
     pub rb: bool,
+    /// X on Xbox, square on PlayStation: talk in games.
+    pub west: bool,
+    /// Y on Xbox, triangle on PlayStation: fire in games.
+    pub north: bool,
+    /// Start / options: play again.
+    pub start: bool,
 }
 
 /// Maps a controller frame to controls for a world's scheme.
@@ -139,6 +145,9 @@ impl Pads {
             east: gp.is_pressed(Button::East),
             lb: gp.is_pressed(Button::LeftTrigger),
             rb: gp.is_pressed(Button::RightTrigger),
+            west: gp.is_pressed(Button::West),
+            north: gp.is_pressed(Button::North),
+            start: gp.is_pressed(Button::Start),
         };
         Some((gp.name().to_string(), state))
     }

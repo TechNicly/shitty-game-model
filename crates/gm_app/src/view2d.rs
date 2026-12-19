@@ -121,6 +121,29 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, zoom: f32) {
         }
     }
 
+    // A game's things, walls and trail.
+    for t in scene.things {
+        let at = to_screen(t.at.x, t.at.y);
+        let r = (t.radius as f32 * px).max(2.0);
+        if rect.expand(r).contains(at) {
+            let [cr, cg, cb] = t.color;
+            painter.rect_filled(
+                egui::Rect::from_center_size(at, Vec2::splat(r * 2.0)),
+                2.0,
+                Color32::from_rgb(cr, cg, cb),
+            );
+            if let Some(name) = &t.label {
+                painter.text(
+                    at - Vec2::new(0.0, r + 2.0),
+                    Align2::CENTER_BOTTOM,
+                    name,
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(230, 230, 240),
+                );
+            }
+        }
+    }
+
     // Loose rocks.
     let rock_r = (PROP_RADIUS as f32 * px).max(2.0);
     for p in scene.props {

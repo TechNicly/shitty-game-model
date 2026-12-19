@@ -103,6 +103,7 @@ const MAX_ENTS: usize = 220;
 const SHOT_LIFE: f64 = 3.0;
 const HURT_GRACE: f64 = 1.5;
 
+#[derive(Clone)]
 pub struct Play {
     pub game: Game,
     pub ents: Vec<Ent>,
