@@ -195,7 +195,16 @@ pub static TRAITS: &[Trait] = &[
         key: "insane",
         group: Group::Speed,
         hint: "almost no speed limit: cross the world in seconds",
-        words: &["insane", "lightspeed", "warp", "hyperspace", "ludicrous"],
+        words: &[
+            "insane",
+            "lightspeed",
+            "warp",
+            "hyperspace",
+            "ludicrous",
+            "crazy",
+            "chaotic",
+            "chaos",
+        ],
         apply: |l| l.speed_limit = 50_000.0,
     },
     Trait {

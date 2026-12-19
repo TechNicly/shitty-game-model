@@ -55,6 +55,8 @@ pub struct World {
     pub actors: Vec<Actor>,
     /// Counts spawns, so each batch wanders differently.
     spawned: u64,
+    /// The player asked to fly: gravity doesn't pull their ship, and they get flight controls.
+    pub fly: bool,
     pub visitors: BTreeMap<u32, RemoteShip>,
     pub violations: HashMap<Violation, u64>,
 }
@@ -67,6 +69,7 @@ pub struct WorldState {
     laws: Laws,
     ship: Body,
     actors: Vec<Actor>,
+    fly: bool,
 }
 
 /// What changed when a spec was applied.
@@ -147,6 +150,7 @@ fn new_world(name: &str, net_id: u32, spec: WorldSpec, ranges: LawRanges) -> Wor
         props: spawn_props(&content, net_id ^ spec.recipe.seed),
         actors: Vec::new(),
         spawned: 0,
+        fly: false,
         spec,
         custom: false,
         laws,
@@ -359,6 +363,7 @@ impl Universe {
             laws: w.laws,
             ship: w.ship,
             actors: w.actors.clone(),
+            fly: w.fly,
         })
     }
 
@@ -370,6 +375,14 @@ impl Universe {
             w.laws = state.laws;
             w.ship = state.ship;
             w.actors = state.actors;
+            w.fly = state.fly;
+        }
+    }
+
+    /// Lets the player fly, or walk again.
+    pub fn set_fly(&mut self, id: WorldId, on: bool) {
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.fly = on;
         }
     }
 
@@ -393,11 +406,15 @@ impl Universe {
             }
             let (laws, limits, content) = (w.laws, w.limits, w.content.clone());
             if *id == selected {
+                let mut own_laws = laws;
+                if w.fly {
+                    own_laws.gravity_mode = gm_laws::GravityMode::Off;
+                }
                 advance(
                     &mut w.ship,
                     Some(own),
                     SHIP_RADIUS,
-                    &laws,
+                    &own_laws,
                     &limits,
                     &content,
                     &mut w.violations,
@@ -716,6 +733,32 @@ mod tests {
         u.teleport(root, Place::Up(50.0)).unwrap();
         u.apply_spec(root, spec("empty deep space"));
         assert!(u.teleport(root, Place::Ground).is_err());
+    }
+
+    #[test]
+    fn flying_stops_gravity_pulling_you() {
+        let mut u = Universe::new();
+        let root = u.root();
+        u.apply_spec(root, spec("hills with gravity"));
+        let z = |u: &Universe| {
+            u.world(root)
+                .unwrap()
+                .ship
+                .pos
+                .offset_from(&WorldPos::ORIGIN)[2]
+        };
+        u.teleport(root, Place::Sky).unwrap();
+        u.set_fly(root, true);
+        let start = z(&u);
+        for _ in 0..120 {
+            u.tick(root, &Controls::default(), DT);
+        }
+        assert!((start - z(&u)).abs() < 1.0, "fell while flying");
+        u.set_fly(root, false);
+        for _ in 0..120 {
+            u.tick(root, &Controls::default(), DT);
+        }
+        assert!(start - z(&u) > 5.0, "didn't fall after landing");
     }
 
     #[test]

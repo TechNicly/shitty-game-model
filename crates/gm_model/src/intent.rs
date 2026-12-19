@@ -39,6 +39,15 @@ pub enum Action {
     Stop,
     /// Undo the last request.
     Undo,
+    /// Let the player fly (gravity stops pulling them), or walk again.
+    Fly(bool),
+    /// Put the player and the loose rocks back where they started.
+    Restart,
+    /// A whole game was asked for ("make a snake game"): the game model's job, not a thing
+    /// to spawn. Holds the clause.
+    Game(String),
+    /// Something understood but not possible yet. Holds the honest reply.
+    Unsupported(String),
 }
 
 /// A whole line, read.
@@ -69,6 +78,11 @@ pub fn describe_action(a: &Action) -> String {
         Action::Clear(None) => "remove everything added".into(),
         Action::Stop => "stop".into(),
         Action::Undo => "undo".into(),
+        Action::Fly(true) => "let you fly".into(),
+        Action::Fly(false) => "walk again".into(),
+        Action::Restart => "reset".into(),
+        Action::Game(g) => format!("make a game: {g}"),
+        Action::Unsupported(why) => why.clone(),
     }
 }
 
@@ -104,6 +118,115 @@ const UNDO: &[&str] = &[
     "nevermind",
 ];
 const STOP: &[&str] = &["stop", "freeze", "halt", "stay", "brake"];
+/// Doing words. They never name a thing ("make the asteroids move around" isn't a "move").
+const VERBS: &[&str] = &[
+    "move", "moves", "moving", "fly", "flies", "run", "runs", "walk", "walks", "chase", "chases",
+    "follow", "follows", "attack", "attacks", "spin", "spins", "float", "floats", "bounce",
+    "bounces", "explode", "explodes", "grow", "grows", "shrink", "shrinks", "glow", "glows",
+    "dance", "dances", "swim", "swims", "shoot", "shoots", "fight", "fights", "talk", "talks",
+    "die", "dies", "roam", "roams", "wander", "wanders", "rotate", "rotates", "turn", "turns",
+    "go", "goes", "come", "comes", "look", "looks", "jump", "jumps", "work", "works", "act",
+    "behave", "react", "hunt", "hunts", "flee", "flees", "hide", "hides", "sing", "sings",
+];
+const COLOURS: &[&str] = &[
+    "red",
+    "black",
+    "white",
+    "blue",
+    "green",
+    "yellow",
+    "purple",
+    "pink",
+    "orange",
+    "brown",
+    "grey",
+    "gray",
+    "gold",
+    "golden",
+    "silver",
+    "cyan",
+    "magenta",
+    "rainbow",
+    "colour",
+    "color",
+    "colours",
+    "colors",
+    "colorful",
+    "colourful",
+];
+/// Parts of a game rather than things in a world.
+const FEATURES: &[&str] = &[
+    "system",
+    "systems",
+    "chat",
+    "announcement",
+    "announcements",
+    "menu",
+    "menus",
+    "ui",
+    "hud",
+    "music",
+    "sound",
+    "sounds",
+    "song",
+    "songs",
+    "inventory",
+    "quest",
+    "quests",
+    "dialogue",
+    "dialog",
+    "score",
+    "scores",
+    "scoreboard",
+    "leaderboard",
+    "timer",
+    "save",
+    "saving",
+    "feature",
+    "features",
+    "mode",
+    "modes",
+    "settings",
+    "achievement",
+    "achievements",
+    "level",
+    "levels",
+    "story",
+    "cutscene",
+    "cutscenes",
+    "health",
+    "lives",
+    "ammo",
+    "shop",
+    "economy",
+];
+/// Words that mean a whole game is wanted.
+const GAME_WORDS: &[&str] = &[
+    "game",
+    "games",
+    "minigame",
+    "rpg",
+    "shooter",
+    "roguelike",
+    "puzzle",
+    "slot",
+    "casino",
+    "poker",
+    "blackjack",
+    "chess",
+    "checkers",
+    "snake",
+    "pong",
+    "fallout",
+    "catan",
+    "tycoon",
+    "simulator",
+    "sim",
+    "quest",
+    "dungeon",
+    "boss",
+    "board",
+];
 /// Words that never name a thing.
 const NOT_THINGS: &[&str] = &[
     "into",
@@ -205,6 +328,42 @@ const NOT_THINGS: &[&str] = &[
     "in",
     "on",
     "at",
+    "this",
+    "that",
+    "these",
+    "those",
+    "map",
+    "maps",
+    "world",
+    "worlds",
+    "place",
+    "area",
+    "shit",
+    "shitty",
+    "fuck",
+    "fucking",
+    "damn",
+    "thing",
+    "more",
+    "less",
+    "very",
+    "really",
+    "super",
+    "way",
+    "cool",
+    "awesome",
+    "everyone",
+    "everybody",
+    "kind",
+    "sort",
+    "like",
+    "lol",
+    "i",
+    "let",
+    "make",
+    "build",
+    "want",
+    "need",
 ];
 
 fn number_word(w: &str) -> Option<u32> {
@@ -340,8 +499,55 @@ fn action(c: &[String]) -> Option<Action> {
     {
         return Some(Action::Undo);
     }
+    if c.len() <= 3 && has(c, &["reset", "restart", "respawn"]) || joined == "start over" {
+        return Some(Action::Restart);
+    }
+    // Flying: "make me fly", "let me fly", "flying mode"; "stop flying" walks again. With a
+    // place it's a teleport instead ("fly me to the sky").
+    let place = has(c, SKY) || has(c, GROUND) || has(c, HOME);
+    if has(c, &["fly", "flying", "flight", "hover"]) && !place {
+        let off = has(
+            c,
+            &["stop", "no", "off", "disable", "without", "cant", "cannot"],
+        );
+        if off || has(c, &["me", "i", "us", "let", "mode", "on", "can", "enable"]) {
+            return Some(Action::Fly(!off));
+        }
+    }
+    if joined == "walk" || has(c, &["land", "walk", "walking"]) && has(c, &["me", "let", "mode"]) {
+        return Some(Action::Fly(false));
+    }
     if c.len() <= 2 && has(c, STOP) {
         return Some(Action::Stop);
+    }
+    // A whole game: the game model's job, never a thing called "snake game".
+    if has(c, GAME_WORDS) {
+        return Some(Action::Game(joined));
+    }
+    // Parts of a game ("add a chat system") aren't things to put in the world.
+    if let Some(f) = c.iter().find(|w| FEATURES.contains(&w.as_str())) {
+        return Some(Action::Unsupported(format!(
+            "\"{f}\" is part of a game, not a thing to put in the world; game parts come with the game model, which isn't built yet"
+        )));
+    }
+    let first = c.first().map(|w| w.as_str()).unwrap_or("");
+    let numbered = c.iter().any(|w| w.parse::<u32>().is_ok());
+    // Colours: "make the blocks black". ("add 3 red robots" is still three red robots.)
+    if has(c, COLOURS)
+        && !numbered
+        && (has(c, &["paint", "colour", "color", "recolour", "recolor"])
+            || (["make", "turn", "change"].contains(&first)
+                && c.last().is_some_and(|w| COLOURS.contains(&w.as_str()))))
+    {
+        return Some(Action::Unsupported(
+            "colours can't be changed yet; the renderer picks them for now".into(),
+        ));
+    }
+    // Behaviour: "make the asteroids move around", "let the robots dance".
+    if ["make", "let", "have", "get"].contains(&first) && has(&c[1..], VERBS) && !numbered {
+        return Some(Action::Unsupported(
+            "i can't change how things behave yet; the world's rocks and things only follow its laws for now".into(),
+        ));
     }
     // Teleports: a moving verb plus a place, or "up 200", or "forward 100".
     let moving = has(c, TELEPORT_VERBS) || c.first().is_some_and(|w| w == "to");
@@ -391,6 +597,7 @@ fn things(c: &[String], unknown: &[String], spawning: bool) -> Vec<Action> {
         unknown.iter().any(|u| u == w)
             && !NOT_THINGS.contains(&w)
             && !SPAWN_VERBS.contains(&w)
+            && !VERBS.contains(&w)
             && number_word(w).is_none()
     };
     let mut out = Vec::new();
@@ -406,6 +613,10 @@ fn things(c: &[String], unknown: &[String], spawning: bool) -> Vec<Action> {
         }
         let run = &c[start..i];
         let head = run.last().unwrap();
+        // A colour describes a thing ("red robot") but is never one.
+        if COLOURS.contains(&head.as_str()) {
+            continue;
+        }
         // Right before a word the world model knows, it describes that word ("spooky hills").
         if !spawning && c.get(i).is_some_and(|n| KeywordModel::knows(n)) {
             continue;
@@ -536,6 +747,50 @@ mod tests {
         );
         assert_eq!(t("undo"), vec![Action::Undo]);
         assert_eq!(t("stop"), vec![Action::Stop]);
+    }
+
+    #[test]
+    fn lines_from_the_first_video_no_longer_become_boxes() {
+        let t = |s: &str| read(s).actions;
+        let unsupported = |s: &str| {
+            let a = t(s);
+            assert!(
+                a.len() == 1 && matches!(a[0], Action::Unsupported(_)),
+                "{s}: {a:?}"
+            );
+        };
+        for s in [
+            "make a snake game",
+            "make a triangle game",
+            "make a hex pattern catan game",
+            "make a board game",
+            "make an arcade game",
+            "make shitty fallout",
+        ] {
+            assert!(
+                matches!(t(s).as_slice(), [Action::Game(_)]),
+                "{s}: {:?}",
+                t(s)
+            );
+        }
+        unsupported("make the asteroids move around");
+        unsupported("add announcements");
+        unsupported("add a chat system");
+        unsupported("make the blocks black");
+        assert_eq!(t("make me fly"), vec![Action::Fly(true)]);
+        assert_eq!(t("stop flying"), vec![Action::Fly(false)]);
+        assert_eq!(t("fly me to the sky"), vec![Action::Teleport(Place::Sky)]);
+        assert_eq!(t("reset"), vec![Action::Restart]);
+        assert_eq!(
+            t("add cows around the map"),
+            vec![spawn("cow", DEFAULT_MANY)]
+        );
+        // "crazy" is a design word now, and "this shit" names nothing.
+        let r = read("make this shit crazy");
+        assert!(r.actions.is_empty(), "{:?}", r.actions);
+        assert_eq!(r.design, "make this shit crazy");
+        assert_eq!(t("add 3 red robots"), vec![spawn("red robot", 3)]);
+        assert_eq!(t("kill everything"), vec![Action::Clear(None)]);
     }
 
     #[test]

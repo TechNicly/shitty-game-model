@@ -351,6 +351,22 @@ impl App {
                 self.universe.stop(id);
                 "stopped".into()
             }
+            Action::Fly(true) => {
+                self.universe.set_fly(id, true);
+                "you can fly now: gravity doesn't pull you (say \"stop flying\" to walk)".into()
+            }
+            Action::Fly(false) => {
+                self.universe.set_fly(id, false);
+                "walking again".into()
+            }
+            Action::Restart => {
+                self.universe.reset_world(id);
+                "reset: you're back at the start".into()
+            }
+            Action::Game(_) => {
+                "whole games come from the game model, which is being built right now; nothing changed yet".into()
+            }
+            Action::Unsupported(why) => why.clone(),
         }
     }
 
@@ -1028,7 +1044,13 @@ impl App {
         }
         self.universe
             .world(self.selected)
-            .map(|w| ControlScheme::for_laws(&w.laws))
+            .map(|w| {
+                let mut laws = w.laws;
+                if w.fly {
+                    laws.gravity_mode = gm_laws::GravityMode::Off;
+                }
+                ControlScheme::for_laws(&laws)
+            })
             .unwrap_or(ControlScheme::Flight3D)
     }
 

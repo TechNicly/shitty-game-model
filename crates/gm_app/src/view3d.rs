@@ -486,8 +486,18 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
         ));
     }
 
+    // Nearest first; a label that would sit on top of one already drawn is skipped, so a
+    // crowd reads as a few names instead of a smear.
+    let mut placed: Vec<Pos2> = Vec::new();
     for (_, at, name) in labels {
         if let Some((s, _)) = cam.project(at) {
+            if placed
+                .iter()
+                .any(|p| (p.x - s.x).abs() < 46.0 && (p.y - s.y).abs() < 13.0)
+            {
+                continue;
+            }
+            placed.push(s);
             painter.text(
                 s,
                 Align2::CENTER_BOTTOM,
