@@ -13,6 +13,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actors;
 mod llm;
 mod multiplayer;
 mod pad;
@@ -25,8 +26,12 @@ use gm_core::TickClock;
 use gm_laws::traits::{self, Group, TRAITS};
 use gm_laws::{Dimensions, GravityMode, PhysicsModel};
 use gm_math::WorldPos;
+use gm_model::intent::{self, Action};
 use gm_model::{KeywordModel, WorldModel, WorldSpec, EXAMPLES};
 use gm_physics::{Body, ControlScheme, Controls};
+
+/// Placeholder in a reply while the local model reads the world part.
+const THINKING: &str = "the local model is reading the world part...";
 use gm_worldgen::stream::{Quality, Streamer, TIERS};
 use gm_worldgen::{Content, Face, Kind};
 use multiplayer::Multiplayer;
@@ -45,6 +50,7 @@ pub struct Scene<'a> {
     pub ship: &'a Body,
     pub others: &'a [ShipView],
     pub props: &'a [Body],
+    pub actors: &'a [actors::Actor],
     pub content: &'a Content,
     /// Streamed chunk meshes around the ship (3D).
     pub chunks: &'a [Arc<Vec<Face>>],
@@ -95,6 +101,14 @@ struct App {
     stream: Option<Streamer>,
     /// Quality ceiling, 0 (shitty) to 3 (best).
     quality: u8,
+    /// The conversation so far: what you typed and what happened.
+    log: Vec<(String, String)>,
+    /// The log line waiting for the local model's reading, and the placeholder in it.
+    pending: Option<usize>,
+    /// World states before each request, newest last, for undo.
+    history: Vec<universe::WorldState>,
+    /// Whether the local model may load. Separate from quality.
+    model_on: bool,
     /// Connected controllers.
     pads: pad::Pads,
     /// The controller in use, if any, for the on-screen help.
@@ -168,7 +182,11 @@ impl App {
                 net
             },
             model: Box::new(KeywordModel),
-            prompt: EXAMPLES[0].prompt.to_string(),
+            prompt: String::new(),
+            log: Vec::new(),
+            pending: None,
+            history: Vec::new(),
+            model_on: true,
             llm: llm::Llm::off(),
             queued: None,
             asked: None,
@@ -178,7 +196,7 @@ impl App {
             pad_name: None,
             quality: 2,
             toast: Some((
-                "welcome! this is a block world. describe your own world in the panel on the right"
+                "welcome! type anything in the box on the right: a world, things to add, or where to go"
                     .into(),
                 Instant::now(),
             )),
@@ -186,7 +204,10 @@ impl App {
         if let Some(q) = arg_value(args, "--quality").and_then(|s| s.parse::<u8>().ok()) {
             app.quality = q.min(3);
         }
-        app.llm.set_enabled(app.quality >= 2);
+        if args.iter().any(|a| a == "--no-model") {
+            app.model_on = false;
+        }
+        app.llm.set_enabled(app.model_on);
         // Repeatable starting points from the command line.
         if let Some(name) = arg_value(args, "--example") {
             let wanted = name.replace('-', " ").to_lowercase();
@@ -235,30 +256,109 @@ impl App {
         self.set_spec(spec, format!("example: {}", ex.name));
     }
 
-    /// Applies the describe box to the selected world. With a local model loaded, the model
-    /// reads it on a background thread and the result lands in a moment; otherwise the
-    /// keyword model reads it right away.
+    /// Handles a line from the prompt box: actions happen at once, named things appear, and
+    /// the world part goes to the local model (or the keyword reader). Every line gets a reply.
     fn make_it(&mut self) {
-        if self.llm.ready() && !self.prompt.trim().is_empty() && self.llm.submit(&self.prompt) {
-            self.asked = Some(self.prompt.clone());
-            self.say("the local model is reading that...");
+        let text = self.prompt.trim().to_string();
+        if text.is_empty() {
             return;
         }
-        if self.llm.loading() && !self.prompt.trim().is_empty() {
-            // Answer instantly with keywords now; the model refines it when it's ready.
-            self.queued = Some(self.prompt.clone());
+        let req = intent::read(&text);
+        // A line that undoes doesn't save a state first, or undo would just undo itself.
+        if !req.actions.contains(&Action::Undo) {
+            if let Some(state) = self.universe.save_state(self.selected) {
+                self.history.push(state);
+                if self.history.len() > 30 {
+                    self.history.remove(0);
+                }
+            }
         }
-        let Some(w) = self.universe.world(self.selected) else {
-            return;
+        let mut said: Vec<String> = Vec::new();
+        for a in &req.actions {
+            said.push(self.act(a));
+        }
+        // The world part. A line with nothing recognisable still goes to the local model,
+        // which may read more into it than the keywords did.
+        let design_text = if req.design.is_empty() && req.actions.is_empty() {
+            text.clone()
+        } else {
+            req.design.clone()
         };
-        let design = self.model.interpret(&self.prompt);
-        if design.is_empty() {
-            self.say("nothing in that description matched anything yet; try an example");
-            return;
+        if !design_text.is_empty() {
+            if self.llm.ready() && self.llm.submit(&design_text) {
+                self.asked = Some(design_text);
+                self.pending = Some(self.log.len());
+                said.insert(0, THINKING.to_string());
+            } else {
+                if self.llm.loading() {
+                    // Answer with keywords now; the model refines it when it's ready.
+                    self.queued = Some(design_text.clone());
+                }
+                let design = self.model.interpret(&design_text);
+                if let Some(w) = self.universe.world(self.selected) {
+                    if !design.is_empty() {
+                        let spec = gm_model::apply(&w.spec, &design);
+                        let summary = spec.summary();
+                        self.set_spec(spec, summary.clone());
+                        said.insert(0, summary);
+                    } else if req.actions.is_empty() {
+                        said.push(
+                            "i couldn't find a world, a thing or a place in that. try \"a city with robots\", \"add 3 dragons\" or \"teleport me into the sky\""
+                                .into(),
+                        );
+                    }
+                }
+            }
         }
-        let spec = gm_model::apply(&w.spec, &design);
-        let summary = spec.summary();
-        self.set_spec(spec, summary);
+        let reply = said.join(" · ");
+        self.say(reply.clone());
+        self.log.push((text, reply));
+        if self.log.len() > 50 {
+            self.log.remove(0);
+            self.pending = self.pending.and_then(|i| i.checked_sub(1));
+        }
+        self.prompt.clear();
+    }
+
+    /// Does one action now and says what happened.
+    fn act(&mut self, a: &Action) -> String {
+        let id = self.selected;
+        match a {
+            Action::Undo => match self.history.pop() {
+                Some(state) => {
+                    self.universe.restore_state(id, state);
+                    "undone".into()
+                }
+                None => "nothing to undo".into(),
+            },
+            Action::Teleport(place) => match self.universe.teleport(id, *place) {
+                Ok(()) => intent::describe_action(a).replace("teleport", "teleported"),
+                Err(why) => why.into(),
+            },
+            Action::Spawn { thing, count } => match self.universe.spawn(id, thing, *count) {
+                0 => format!(
+                    "no room for more things ({} max); try \"clear everything\"",
+                    actors::MAX_ACTORS
+                ),
+                n => format!("added {n} {}", intent::plural(thing, n as u32)),
+            },
+            Action::Clear(thing) => match (self.universe.clear(id, thing.as_deref()), thing) {
+                (0, Some(t)) => format!("there weren't any {} here", intent::plural(t, 2)),
+                (0, None) => "there was nothing to remove".into(),
+                (n, _) => format!("removed {n}"),
+            },
+            Action::Stop => {
+                self.universe.stop(id);
+                "stopped".into()
+            }
+        }
+    }
+
+    /// Puts the selected world back how it was before the last request.
+    fn undo(&mut self) {
+        let reply = self.act(&Action::Undo);
+        self.say(reply.clone());
+        self.log.push(("undo".into(), reply));
     }
 
     /// Applies a finished reading from the local model.
@@ -278,10 +378,12 @@ impl App {
             return;
         };
         if design.is_empty() {
-            self.say(format!(
-                "the local model found nothing to change ({:.1}s)",
+            let msg = format!(
+                "the local model found nothing to change in the world ({:.1}s)",
                 took.as_secs_f32()
-            ));
+            );
+            self.fill_pending(&msg);
+            self.say(msg);
             return;
         }
         let spec = gm_model::apply(&w.spec, &design);
@@ -292,9 +394,17 @@ impl App {
             format!(" · {:.1}s", took.as_secs_f32())
         };
         let msg = format!("{} · {note}{when}", spec.summary());
+        self.fill_pending(&spec.summary());
         self.set_spec(spec, msg);
         if let (Some(text), Some(w)) = (self.asked.take(), self.universe.world(self.selected)) {
             self.last_reading = Some((text, w.spec.clone(), Instant::now()));
+        }
+    }
+
+    /// Replaces the "reading..." placeholder in the waiting log line with the model's answer.
+    fn fill_pending(&mut self, answer: &str) {
+        if let Some((_, reply)) = self.pending.take().and_then(|i| self.log.get_mut(i)) {
+            *reply = reply.replacen(THINKING, answer, 1);
         }
     }
 
@@ -482,7 +592,110 @@ impl App {
         let custom = world.custom;
         ui.label(RichText::new(current.summary()).strong());
 
-        // The quality ceiling: how good it may get. Refinement keeps working up to it.
+        // The conversation: what you asked and what happened, newest at the bottom.
+        if self.log.is_empty() {
+            ui.small(RichText::new("type anything: a world, things to add, or where to go").weak());
+            for tip in [
+                "a city with robots",
+                "teleport me into the sky",
+                "add a swarm of bees",
+                "low gravity hills, then take me home",
+            ] {
+                if ui
+                    .small_button(format!("\"{tip}\""))
+                    .on_hover_text("click to try it")
+                    .clicked()
+                {
+                    self.prompt = tip.to_string();
+                    self.make_it();
+                }
+            }
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for (you, reply) in &self.log {
+                        ui.label(
+                            RichText::new(format!("> {you}"))
+                                .color(Color32::from_rgb(170, 200, 255)),
+                        );
+                        ui.label(RichText::new(reply).color(Color32::from_rgb(200, 200, 200)));
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+
+        // The prompt box, with a live preview of what it will do.
+        let mut make = false;
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.prompt)
+                .hint_text("a world, things to add, or where to go...")
+                .desired_width(f32::INFINITY),
+        );
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            make = true;
+            edit.request_focus();
+        }
+        let thinking = self.llm.busy();
+        let mut undo = false;
+        ui.horizontal(|ui| {
+            let can = !thinking && !self.prompt.trim().is_empty();
+            if ui
+                .add_enabled(can, egui::Button::new("go"))
+                .on_hover_text("or press enter")
+                .clicked()
+            {
+                make = true;
+            }
+            if ui
+                .add_enabled(!self.history.is_empty(), egui::Button::new("undo"))
+                .on_hover_text("put the world back how it was before your last line")
+                .clicked()
+            {
+                undo = true;
+            }
+            if thinking {
+                ui.add(egui::Spinner::new());
+                ui.small("thinking...");
+            }
+        });
+        if !self.prompt.trim().is_empty() {
+            let req = intent::read(&self.prompt);
+            let mut plan = Vec::new();
+            if !req.design.is_empty() {
+                let d = self.model.interpret(&req.design);
+                let preview = gm_model::apply(&current, &d);
+                if preview != current {
+                    plan.push(preview.summary());
+                } else if self.llm.loaded() {
+                    plan.push("the local model reads the world part".into());
+                }
+            }
+            plan.extend(req.describe());
+            let line = if plan.is_empty() {
+                if self.llm.loaded() {
+                    "the local model will try to read this".to_string()
+                } else {
+                    "not sure yet; press enter and i'll say what i found".to_string()
+                }
+            } else {
+                format!("will: {}", plan.join(" · "))
+            };
+            ui.small(line);
+        }
+        let mut on = self.model_on;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut on, "local model")
+                .on_hover_text("reads worlds more cleverly; runs on your pc and uses about 1 gb of memory. off = instant keyword reader");
+            ui.small(RichText::new(self.llm.status_text()).weak());
+        });
+        if on != self.model_on {
+            self.model_on = on;
+            self.llm.set_enabled(on);
+        }
+
+        // The quality ceiling: how good the world may get. Refinement keeps working up to it.
         let mut q = self.quality;
         ui.horizontal(|ui| {
             ui.label("quality");
@@ -493,77 +706,18 @@ impl App {
             );
         });
         ui.small(match q {
-            0 => "chunky and close; the instant keyword reader handles descriptions",
-            1 => "see further, still chunky; keyword reader",
-            2 => {
-                "sharp nearby, refining further while you play; the local model reads descriptions"
-            }
-            _ => "sharpest and furthest; the local model reads descriptions",
+            0 => "chunky and close",
+            1 => "see further, still chunky",
+            2 => "sharp nearby, refining further while you play",
+            _ => "sharpest and furthest",
         });
         if q != self.quality {
             self.quality = q;
-            self.llm.set_enabled(q >= 2);
             self.say(format!(
                 "quality: {} (the world refines up to this)",
                 TIERS[q as usize]
             ));
         }
-        ui.add_space(6.0);
-
-        // The describe box, with a live preview of what it will do.
-        let mut make = false;
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.prompt)
-                .hint_text("describe a world, e.g. \"blocky hills with low gravity\"")
-                .desired_width(f32::INFINITY),
-        );
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            make = true;
-        }
-        let design = self.model.interpret(&self.prompt);
-        let preview = gm_model::apply(&current, &design);
-        let model_on = self.llm.loaded();
-        let thinking = self.llm.busy();
-        ui.horizontal(|ui| {
-            let can = if model_on {
-                !thinking && !self.prompt.trim().is_empty()
-            } else {
-                preview != current
-            };
-            if ui
-                .add_enabled(can, egui::Button::new("make it"))
-                .on_hover_text("or press enter")
-                .clicked()
-            {
-                make = true;
-            }
-            if thinking {
-                ui.add(egui::Spinner::new());
-                ui.small("thinking...");
-            } else if preview != current {
-                let lead = if model_on {
-                    "quick preview"
-                } else {
-                    "will become"
-                };
-                ui.small(format!("{lead}: {}", preview.summary()));
-            } else if !self.prompt.trim().is_empty() && !model_on {
-                ui.small("that's already this world");
-            }
-        });
-        if model_on && !thinking {
-            ui.small("press enter and the local model reads it properly");
-        }
-        if !design.notes.is_empty() {
-            ui.small(format!("read as: {}", design.notes.join(", ")));
-        }
-        if !design.unknown.is_empty() && !model_on {
-            ui.small(
-                RichText::new(format!("didn't understand: {}", design.unknown.join(", ")))
-                    .color(Color32::from_rgb(200, 150, 90)),
-            );
-        }
-        ui.small(RichText::new(format!("read by: {}", self.llm.status_text())).weak());
 
         // Examples: each is just a prompt plus a seed.
         ui.separator();
@@ -753,7 +907,15 @@ impl App {
             .on_hover_text("put everything back where it started")
             .clicked();
 
-        if let Some(i) = load {
+        // Examples and chip edits can be undone too.
+        if load.is_some() || next.is_some() {
+            if let Some(state) = self.universe.save_state(self.selected) {
+                self.history.push(state);
+            }
+        }
+        if undo {
+            self.undo();
+        } else if let Some(i) = load {
             self.load_example(i);
         } else if make {
             self.make_it();
@@ -783,6 +945,7 @@ impl App {
                 ship: &remote.me.body,
                 others: &remote.others,
                 props: &[],
+                actors: &[],
                 content: &remote.content,
                 chunks: &chunks,
                 ground: remote.snapshot.ground,
@@ -809,6 +972,7 @@ impl App {
                 ship: &world.ship,
                 others: &others,
                 props: &world.props,
+                actors: &world.actors,
                 content: &world.content,
                 chunks: &chunks,
                 ground: world.laws.ground,

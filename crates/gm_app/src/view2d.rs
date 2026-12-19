@@ -1,6 +1,7 @@
 //! 2D view: the side-on slice of the world (x right, height up), centred on the ship.
 //! A 2D world is the same 3D world constrained to the y = 0 plane, so this draws that slice.
 
+use crate::actors::ACTOR_RADIUS;
 use crate::universe::{PROP_RADIUS, SHIP_RADIUS};
 use crate::Scene;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
@@ -95,6 +96,28 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, zoom: f32) {
                     painter.circle_filled(at, radius, rgb(color));
                 }
             }
+        }
+    }
+
+    // Named things, labelled.
+    let actor_r = (ACTOR_RADIUS as f32 * px).max(3.0);
+    for a in scene.actors {
+        let o = a.body.pos.offset_from(&WorldPos::ORIGIN);
+        let at = to_screen(o[0], o[1]);
+        if rect.expand(actor_r).contains(at) {
+            let [r, g, b] = a.color;
+            painter.rect_filled(
+                egui::Rect::from_center_size(at, Vec2::splat(actor_r * 2.0)),
+                2.0,
+                Color32::from_rgb(r, g, b),
+            );
+            painter.text(
+                at - Vec2::new(0.0, actor_r + 2.0),
+                Align2::CENTER_BOTTOM,
+                &a.kind,
+                FontId::proportional(11.0),
+                Color32::from_rgb(230, 230, 240),
+            );
         }
     }
 

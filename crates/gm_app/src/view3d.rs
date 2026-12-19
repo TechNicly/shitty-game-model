@@ -5,9 +5,10 @@
 //! back-face culling, painter's-algorithm sorting, simple lighting and distance fog. Phase 4
 //! replaces it with the wgpu renderer using the same camera maths.
 
+use crate::actors::ACTOR_RADIUS;
 use crate::universe::PROP_RADIUS;
 use crate::Scene;
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke};
+use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke};
 use glam::{DQuat, DVec3};
 use gm_math::WorldPos;
 use gm_worldgen::Kind;
@@ -242,6 +243,33 @@ const ROCK_TRIS: [[usize; 3]; 8] = [
     [0, 3, 5],
 ];
 
+const A: f64 = ACTOR_RADIUS;
+/// A box for named things. Vertex i has x, y, z = bits 0, 1, 2 of i (0 = -, 1 = +).
+const BOX_VERTS: [DVec3; 8] = [
+    DVec3::new(-A, -A, -A),
+    DVec3::new(A, -A, -A),
+    DVec3::new(-A, A, -A),
+    DVec3::new(A, A, -A),
+    DVec3::new(-A, -A, A),
+    DVec3::new(A, -A, A),
+    DVec3::new(-A, A, A),
+    DVec3::new(A, A, A),
+];
+const BOX_TRIS: [[usize; 3]; 12] = [
+    [0, 2, 1],
+    [1, 2, 3],
+    [4, 5, 6],
+    [5, 7, 6],
+    [0, 1, 4],
+    [1, 5, 4],
+    [2, 6, 3],
+    [3, 6, 7],
+    [0, 4, 2],
+    [2, 4, 6],
+    [1, 3, 5],
+    [3, 7, 5],
+];
+
 /// Draws a 3D world from a chase camera behind the scene's ship.
 /// `distance` is the camera distance in metres.
 pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
@@ -424,6 +452,18 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
             edge,
         );
     }
+    // Named things, with their names over the nearest ones.
+    let mut labels: Vec<(f64, DVec3, &str)> = Vec::new();
+    for a in scene.actors {
+        let at = a.at() - me;
+        frame.mesh(&BOX_VERTS, &BOX_TRIS, at, a.body.orientation, a.color, edge);
+        let d = at.length();
+        if d < 160.0 {
+            labels.push((d, at + DVec3::Z * (ACTOR_RADIUS + 1.0), &a.kind));
+        }
+    }
+    labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    labels.truncate(24);
     for other in scene.others {
         let o = other.body.pos.offset_from(&WorldPos::ORIGIN);
         let at = DVec3::new(o[0], o[1], o[2]) - me;
@@ -444,6 +484,18 @@ pub fn draw(painter: &Painter, rect: Rect, scene: &Scene, distance: f64) {
             p.fill,
             Stroke::new(0.6_f32, p.outline),
         ));
+    }
+
+    for (_, at, name) in labels {
+        if let Some((s, _)) = cam.project(at) {
+            painter.text(
+                s,
+                Align2::CENTER_BOTTOM,
+                name,
+                FontId::proportional(12.0),
+                Color32::from_rgb(235, 235, 245),
+            );
+        }
     }
 
     // Shadow under the ship, a strong cue for height, then the ship itself on top.

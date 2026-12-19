@@ -6,6 +6,8 @@
 //! the same trait later, constrained to produce the same [`Design`], so nothing else in the
 //! engine changes.
 
+pub mod intent;
+
 use gm_laws::traits::{self, Group, RECIPES, TRAITS};
 use gm_worldgen::{Kind, Recipe};
 
@@ -355,6 +357,11 @@ pub fn read_explicit(text: &str) -> Design {
 pub struct KeywordModel;
 
 impl KeywordModel {
+    /// True if `word` means something to the keyword reader on its own (exactly, not by typo).
+    pub fn knows(word: &str) -> bool {
+        Self::lookup(word).is_some()
+    }
+
     fn lookup(word: &str) -> Option<Meaning> {
         if let Some(t) = TRAITS
             .iter()

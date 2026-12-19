@@ -2,10 +2,12 @@
 //! own slice of the budget. Visitors from other players live in whichever world they joined
 //! and are charged to it.
 
+use crate::actors::{self, Actor, ACTOR_RADIUS, MAX_ACTORS};
 use glam::DVec3;
 use gm_governor::{BudgetError, BudgetId, BudgetTree, Quota};
 use gm_laws::{traits, HardLimits, LawRanges, Laws, Violation};
 use gm_math::WorldPos;
+use gm_model::intent::Place;
 use gm_model::{next_seed, WorldSpec, EXAMPLES};
 use gm_physics::{Body, Controls, Handling};
 use gm_worldgen::{generate, Content};
@@ -49,8 +51,22 @@ pub struct World {
     pub ship: Body,
     /// Loose rocks that obey the world's laws.
     pub props: Vec<Body>,
+    /// Things the player asked for by name.
+    pub actors: Vec<Actor>,
+    /// Counts spawns, so each batch wanders differently.
+    spawned: u64,
     pub visitors: BTreeMap<u32, RemoteShip>,
     pub violations: HashMap<Violation, u64>,
+}
+
+/// Everything a request can change in a world, for undo.
+#[derive(Clone)]
+pub struct WorldState {
+    spec: WorldSpec,
+    custom: bool,
+    laws: Laws,
+    ship: Body,
+    actors: Vec<Actor>,
 }
 
 /// What changed when a spec was applied.
@@ -129,6 +145,8 @@ fn new_world(name: &str, net_id: u32, spec: WorldSpec, ranges: LawRanges) -> Wor
         net_id,
         ship: home_ship(&content),
         props: spawn_props(&content, net_id ^ spec.recipe.seed),
+        actors: Vec::new(),
+        spawned: 0,
         spec,
         custom: false,
         laws,
@@ -242,6 +260,18 @@ impl Universe {
             w.ship = home_ship(&w.content);
             w.props = spawn_props(&w.content, w.net_id ^ w.spec.recipe.seed);
             w.violations.clear();
+            // Things you added come along to the new world, placed around you again.
+            let kinds: Vec<String> = w.actors.iter().map(|a| a.kind.clone()).collect();
+            w.actors.clear();
+            let mut i = 0;
+            while i < kinds.len() {
+                let run = kinds[i..].iter().take_while(|k| **k == kinds[i]).count();
+                w.spawned += 1;
+                w.actors.extend(actors::spawn(
+                    &kinds[i], run, &w.ship, &w.content, &w.laws, w.spawned,
+                ));
+                i += run;
+            }
             let content = w.content.clone();
             for (vid, v) in w.visitors.iter_mut() {
                 v.ship = visitor_ship(&content, *vid);
@@ -250,6 +280,96 @@ impl Universe {
         Applied {
             capped,
             regenerated,
+        }
+    }
+
+    /// Adds `count` of a named thing near the ship. Returns how many fit under the cap.
+    pub fn spawn(&mut self, id: WorldId, thing: &str, count: u32) -> usize {
+        let Some(w) = self.worlds.get_mut(&id) else {
+            return 0;
+        };
+        let room = MAX_ACTORS
+            .saturating_sub(w.actors.len())
+            .min(count as usize);
+        w.spawned += 1;
+        let seed = w.spawned ^ (w.net_id as u64) << 20;
+        w.actors.extend(actors::spawn(
+            thing, room, &w.ship, &w.content, &w.laws, seed,
+        ));
+        room
+    }
+
+    /// Removes things of one kind ("robot" also matches "flying robot"), or all of them.
+    pub fn clear(&mut self, id: WorldId, thing: Option<&str>) -> usize {
+        let Some(w) = self.worlds.get_mut(&id) else {
+            return 0;
+        };
+        let before = w.actors.len();
+        match thing {
+            Some(t) => w
+                .actors
+                .retain(|a| a.kind != t && !a.kind.ends_with(&format!(" {t}"))),
+            None => w.actors.clear(),
+        }
+        before - w.actors.len()
+    }
+
+    /// Moves the ship. Errors say why it can't, e.g. no ground in deep space.
+    pub fn teleport(&mut self, id: WorldId, to: Place) -> Result<(), &'static str> {
+        let w = self.worlds.get_mut(&id).ok_or("no such world")?;
+        let axis = gm_physics::up_axis(&w.laws);
+        let mut o = w.ship.pos.offset_from(&WorldPos::ORIGIN);
+        let floor = actors::floor_under(&w.content, &w.laws, o);
+        match to {
+            Place::Home => {
+                w.ship = home_ship(&w.content);
+                return Ok(());
+            }
+            Place::Sky => o[axis] = floor.unwrap_or(o[axis]).max(o[axis] - 300.0) + 300.0,
+            Place::Ground => {
+                o[axis] = floor.ok_or("there's no ground below you here")? + SHIP_RADIUS + 0.5
+            }
+            Place::Up(m) => o[axis] += m,
+            Place::Forward(m) => {
+                let f = w.ship.forward() * m;
+                o = [o[0] + f.x, o[1] + f.y, o[2] + f.z];
+                if w.laws.dimensions == gm_laws::Dimensions::Two {
+                    o[2] = 0.0;
+                }
+            }
+        }
+        w.ship.pos = WorldPos::from_metres(o).map_err(|_| "that's outside the universe")?;
+        w.ship.vel = DVec3::ZERO;
+        Ok(())
+    }
+
+    /// Stops the ship dead.
+    pub fn stop(&mut self, id: WorldId) {
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.ship.vel = DVec3::ZERO;
+        }
+    }
+
+    /// Everything a request can change, to undo it later.
+    pub fn save_state(&self, id: WorldId) -> Option<WorldState> {
+        let w = self.worlds.get(&id)?;
+        Some(WorldState {
+            spec: w.spec.clone(),
+            custom: w.custom,
+            laws: w.laws,
+            ship: w.ship,
+            actors: w.actors.clone(),
+        })
+    }
+
+    /// Puts a world back the way `save_state` found it.
+    pub fn restore_state(&mut self, id: WorldId, state: WorldState) {
+        self.apply_spec(id, state.spec);
+        if let Some(w) = self.worlds.get_mut(&id) {
+            w.custom = state.custom;
+            w.laws = state.laws;
+            w.ship = state.ship;
+            w.actors = state.actors;
         }
     }
 
@@ -301,6 +421,19 @@ impl Universe {
                     p,
                     None,
                     PROP_RADIUS,
+                    &laws,
+                    &limits,
+                    &content,
+                    &mut w.violations,
+                    dt,
+                );
+            }
+            for a in &mut w.actors {
+                let c = a.think(&laws);
+                advance(
+                    &mut a.body,
+                    Some(&c),
+                    ACTOR_RADIUS,
                     &laws,
                     &limits,
                     &content,
@@ -521,6 +654,68 @@ mod tests {
             "ship should settle, moving at {}",
             w.ship.vel.length()
         );
+    }
+
+    #[test]
+    fn spawned_things_wander_on_the_ground_and_undo_removes_them() {
+        let mut u = Universe::new();
+        let root = u.root();
+        u.apply_spec(root, spec("city"));
+        let before = u.save_state(root).unwrap();
+        assert_eq!(u.spawn(root, "robot", 8), 8);
+        for _ in 0..600 {
+            u.tick(root, &Controls::default(), DT);
+        }
+        let w = u.world(root).unwrap();
+        let moved = w
+            .actors
+            .iter()
+            .filter(|a| a.body.vel.length() > 0.5)
+            .count();
+        assert!(
+            moved >= 4,
+            "robots should be wandering, {moved} of 8 moving"
+        );
+        for a in &w.actors {
+            let p = a.at();
+            let floor = w.content.height_at(p.x, p.y).unwrap_or(0.0).max(0.0);
+            assert!(p.z >= floor - 0.5, "robot fell through the city");
+        }
+        assert_eq!(u.clear(root, Some("robot")), 8);
+        u.spawn(root, "sheep", 3);
+        u.restore_state(root, before);
+        assert!(u.world(root).unwrap().actors.is_empty());
+    }
+
+    #[test]
+    fn spawning_is_capped() {
+        let mut u = Universe::new();
+        let root = u.root();
+        for _ in 0..10 {
+            u.spawn(root, "box", 32);
+        }
+        assert_eq!(u.world(root).unwrap().actors.len(), MAX_ACTORS);
+    }
+
+    #[test]
+    fn teleports_go_where_asked() {
+        let mut u = Universe::new();
+        let root = u.root();
+        u.apply_spec(root, spec("hills with gravity"));
+        let z = |u: &Universe| {
+            u.world(root)
+                .unwrap()
+                .ship
+                .pos
+                .offset_from(&WorldPos::ORIGIN)[2]
+        };
+        u.teleport(root, Place::Sky).unwrap();
+        let high = z(&u);
+        u.teleport(root, Place::Ground).unwrap();
+        assert!(high - z(&u) > 250.0);
+        u.teleport(root, Place::Up(50.0)).unwrap();
+        u.apply_spec(root, spec("empty deep space"));
+        assert!(u.teleport(root, Place::Ground).is_err());
     }
 
     #[test]
