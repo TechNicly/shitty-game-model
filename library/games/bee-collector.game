@@ -1,0 +1,14 @@
+title "bee keeper"
+tags animals collect garden bees tiny
+game
+world 3d hills low slow
+player fly lives 3 speed 9
+kind k0 pickup ball small swarm speed 3 count 12 place scatter
+kind k1 hazard spike medium wander speed 2 count 3 place scatter
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on score 12 do win ;
+on dead do lose ;
+end
+name k0 "bee"
+name k1 "wasp"

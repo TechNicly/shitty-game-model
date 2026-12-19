@@ -1,0 +1,15 @@
+title "kaiju rampage"
+tags monster kaiju city destruction small
+game
+world 3d city normal steady
+player walk lives 5 speed 9
+kind k0 pickup tall big still speed 0 count 12 place scatter
+kind k1 enemy box small chase speed 6 count 4 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on every 15 do spawn k1 3 edges ;
+on score 12 do win ;
+on dead do lose ;
+end
+name k0 "building"
+name k1 "tank"

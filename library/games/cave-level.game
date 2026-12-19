@@ -1,0 +1,17 @@
+title "cave crawl"
+tags platformer 2d cave map small
+map cave
+game
+world 2d maze normal steady
+player platform lives 3 speed 8
+kind k0 pickup ball small still speed 0 count 10 place scatter
+kind k1 enemy box small patrol speed 3 count 3 place scatter
+kind k2 goal tall medium still speed 0 count 1 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on touch player k2 do win ;
+on dead do lose ;
+end
+name k0 "gem"
+name k1 "bat"
+name k2 "exit"

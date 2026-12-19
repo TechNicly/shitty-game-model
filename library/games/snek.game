@@ -1,0 +1,12 @@
+title "snek"
+tags arcade snake tiny classic
+game
+world 3d blocks normal steady
+player walk lives 1 speed 8
+trail deadly 3
+kind k0 pickup ball small still speed 0 count 5 place scatter
+on touch player k0 do add score 1 grow remove second spawn k0 1 scatter ;
+on touch player trail do lose ;
+on score 20 do win ;
+end
+name k0 "apple"

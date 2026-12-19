@@ -4,9 +4,9 @@
 use glam::DVec3;
 
 /// Metres per map cell.
-pub const CELL: f64 = 4.0;
+pub const CELL: f64 = 8.0;
 /// Wall height in metres.
-pub const WALL_HEIGHT: f64 = 4.0;
+pub const WALL_HEIGHT: f64 = 6.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Map {
@@ -26,7 +26,7 @@ impl Map {
             return None;
         }
         let w = rows.iter().map(|r| r.len()).max()?;
-        if w < 3 || w > 200 || rows.len() > 200 {
+        if !(3..=200).contains(&w) || rows.len() > 200 {
             return None;
         }
         let rows = rows

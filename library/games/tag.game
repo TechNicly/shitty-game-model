@@ -1,0 +1,11 @@
+title "tag, you're it"
+tags chase catch animals tiny
+game
+world 3d hills normal steady
+player walk lives 1 speed 11
+kind k0 pickup ball small flee speed 7 count 8 place scatter
+on touch player k0 do add score 1 remove second ;
+on cleared k0 do win ;
+on time 120 do lose ;
+end
+name k0 "chicken"

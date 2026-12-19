@@ -1,0 +1,16 @@
+title "sheep herder"
+tags farm animals chase herding small
+game
+world 3d hills normal slow
+player walk lives 3 speed 9
+kind k0 pickup ball medium flee speed 5 count 10 place scatter
+kind k1 enemy box medium chase speed 5 count 2 place far
+kind k2 goal flat big still speed 0 count 1 place center
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on score 10 do win ;
+on dead do lose ;
+end
+name k0 "sheep"
+name k1 "wolf"
+name k2 "pen"

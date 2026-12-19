@@ -1,0 +1,14 @@
+title "coin dash"
+tags arcade collect coins tiny
+game
+world 3d hills normal steady
+player walk lives 3 speed 10
+kind k0 pickup ball small still speed 0 count 20 place scatter
+kind k1 enemy box medium chase speed 4 count 2 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "coin"
+name k1 "taxman"

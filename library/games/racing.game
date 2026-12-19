@@ -1,0 +1,11 @@
+title "checkpoint race"
+tags racing driving speed time small
+game
+world 3d hills normal fast
+player walk lives 1 speed 20
+kind k0 goal tall medium still speed 0 count 8 place ring
+on touch player k0 do add score 1 remove second faster ;
+on cleared k0 do win ;
+on time 60 do lose ;
+end
+name k0 "checkpoint"

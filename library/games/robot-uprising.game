@@ -1,0 +1,20 @@
+title "robot uprising"
+tags robots scifi city shooter survival small
+game
+world 3d city normal steady
+player walk lives 4 speed 11
+kind k0 enemy box medium chase speed 4 count 8 place far
+kind k1 shot ball small still speed 50 count 0 place near
+kind k2 npc tall medium still speed 0 count 1 place near
+on talk k2 do say warn ;
+on fire do shoot k1 ;
+on touch k1 k0 do remove second remove first add score 1 ;
+on touch player k0 do sub lives 1 ;
+on every 12 do spawn k0 4 edges ;
+on score 25 do win ;
+on dead do lose ;
+end
+name k0 "robot"
+name k1 "emp blast"
+name k2 "last scientist"
+line k2 warn "i built them to fold laundry. they hate laundry now"

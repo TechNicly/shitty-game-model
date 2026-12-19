@@ -1,0 +1,18 @@
+title "cops and robbers"
+tags crime cops city chase heist small
+game
+world 3d city normal fast
+player walk lives 3 speed 13
+kind k0 pickup box small still speed 0 count 10 place scatter
+kind k1 enemy tall medium chase speed 6 count 3 place far
+kind k2 goal flat big still speed 0 count 1 place far
+on touch player k0 do add score 1 remove second ;
+on every 20 do spawn k1 1 edges ;
+on touch player k1 do sub lives 1 respawn ;
+on score 10 do say cheer ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "cash bag"
+name k1 "cop"
+name k2 "hideout"

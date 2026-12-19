@@ -1,0 +1,17 @@
+title "don't look behind you"
+tags horror keys maze dark small
+game
+world 3d maze normal slow
+player walk lives 1 speed 7
+kind k0 pickup box small still speed 0 count 5 place scatter
+kind k1 enemy tall medium chase speed 2 count 1 place far
+kind k2 goal tall medium still speed 0 count 1 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do lose ;
+on every 30 do set k1 chase faster ;
+on cleared k0 do spawn k2 1 far say warn ;
+on touch player k2 do win ;
+end
+name k0 "key"
+name k1 "the thing"
+name k2 "exit door"

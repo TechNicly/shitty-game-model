@@ -1,0 +1,17 @@
+title "sneaky"
+tags stealth heist city guards small
+game
+world 3d city normal slow
+player walk lives 1 speed 8
+kind k0 enemy tall medium patrol speed 4 count 6 place scatter
+kind k1 pickup box small still speed 0 count 3 place far
+kind k2 goal flat big still speed 0 count 1 place near
+on touch player k0 do lose ;
+on touch player k1 do remove second add score 1 ;
+on touch player k2 do say cheer ;
+on score 3 do say cheer ;
+on cleared k1 do win ;
+end
+name k0 "guard"
+name k1 "diamond"
+name k2 "getaway van"

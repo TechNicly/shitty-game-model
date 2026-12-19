@@ -1,0 +1,28 @@
+title "pirate island"
+tags pirates treasure island quests dialogue medium
+game
+world 3d hills normal steady
+player walk lives 4 speed 9
+kind k0 npc tall medium still speed 0 count 1 place near
+kind k1 pickup box small still speed 0 count 6 place scatter
+kind k2 enemy tall medium wander speed 4 count 5 place far
+kind k3 goal box medium still speed 0 count 1 place edges
+kind k4 shot ball small still speed 40 count 0 place near
+quest q0 collect k1 count 4 giver k0
+quest q1 reach k3 count 1 giver k0
+on talk k0 do say offer begin q0 ;
+on done q0 do say rumor begin q1 ;
+on done q1 do win ;
+on fire do shoot k4 ;
+on touch k4 k2 do remove second remove first ;
+on touch player k1 do remove second add score 1 ;
+on touch player k2 do sub lives 1 ;
+on dead do lose ;
+end
+name k0 "captain one-leg"
+name k1 "map piece"
+name k2 "skeleton"
+name k3 "treasure chest"
+name k4 "cannonball"
+line k0 offer "find 4 pieces of me map. i lost them. all of them"
+line k0 rumor "the treasure's out at the edge. probably. arr"

@@ -1,0 +1,22 @@
+title "space station repair"
+tags scifi space station quests dialogue npcs medium
+game
+world 3d empty zero slow
+player fly lives 3 speed 8
+kind k0 npc tall medium still speed 0 count 1 place near
+kind k1 pickup box small wander speed 1 count 8 place scatter
+kind k2 hazard spike small orbit speed 3 count 6 place scatter
+kind k3 goal box big still speed 0 count 1 place far
+quest q0 collect k1 count 6 giver k0
+quest q1 reach k3 count 1 giver k0
+on talk k0 do say offer begin q0 begin q1 ;
+on touch player k1 do remove second ;
+on touch player k2 do sub lives 1 ;
+on done q1 do say thanks win ;
+on dead do lose ;
+end
+name k0 "engineer kowalski"
+name k1 "spare part"
+name k2 "loose wire"
+name k3 "the reactor"
+line k0 offer "station's falling apart. grab 6 spare parts and get to the reactor"

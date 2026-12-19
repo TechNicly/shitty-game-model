@@ -1,0 +1,20 @@
+title "big boss"
+tags boss shooter fantasy small
+game
+world 3d empty normal steady
+player walk lives 5 speed 10
+kind k0 enemy spike big chase speed 3 count 1 place far
+kind k1 enemy ball small chase speed 5 count 3 place far
+kind k2 shot ball small still speed 40 count 0 place near
+on fire do shoot k2 ;
+on touch k2 k1 do remove first remove second ;
+on touch k2 k0 do remove first add score 1 ;
+on every 8 do spawn k1 2 far ;
+on touch player k0 do sub lives 2 ;
+on touch player k1 do sub lives 1 ;
+on score 20 do win ;
+on dead do lose ;
+end
+name k0 "the big one"
+name k1 "minion"
+name k2 "fireball"

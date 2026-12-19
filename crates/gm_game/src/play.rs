@@ -93,6 +93,8 @@ pub struct PlayerView {
 pub struct Input {
     pub fire: bool,
     pub interact: bool,
+    /// Jump. The physics does jumping; the game ignores it. The bot sets it in side views.
+    pub jump: bool,
 }
 
 /// What the player can talk to from here.
@@ -284,6 +286,77 @@ impl Play {
         }
     }
 
+    /// Where something of radius `r` at `p` would stand: on the floor, or on a map wall in side
+    /// views. Unchanged in worlds where nothing falls.
+    pub fn settle(&self, p: DVec3, r: f64, ground: &dyn Ground) -> DVec3 {
+        self.on_floor(p, r, ground)
+    }
+
+    /// The next corridor cell to head for on the way from `from` to `to`, in top-down maps.
+    pub fn path_step(&self, from: DVec3, to: DVec3) -> Option<DVec3> {
+        let m = self.map.as_ref()?;
+        if self.two_d {
+            return None;
+        }
+        let (w, h) = (m.width(), m.rows.len());
+        let cell = |p: DVec3| -> Option<(usize, usize)> {
+            let o = m.centre(0, 0);
+            let x = ((p.x - o.x) / maze::CELL + 0.5).floor();
+            let y = ((p.y - o.y) / maze::CELL + 0.5).floor();
+            (x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h)
+                .then_some((x as usize, y as usize))
+        };
+        let (start, goal) = (cell(from)?, cell(to)?);
+        if start == goal {
+            return None;
+        }
+        // Breadth-first search back from the goal, so the first step is read off directly.
+        let mut prev = vec![vec![None; w]; h];
+        let mut queue = std::collections::VecDeque::from([goal]);
+        prev[goal.1][goal.0] = Some(goal);
+        while let Some((x, y)) = queue.pop_front() {
+            if (x, y) == start {
+                break;
+            }
+            let near = [
+                (x + 1, y),
+                (x.wrapping_sub(1), y),
+                (x, y + 1),
+                (x, y.wrapping_sub(1)),
+            ];
+            for (nx, ny) in near {
+                if nx < w && ny < h && m.rows[ny][nx] != '#' && prev[ny][nx].is_none() {
+                    prev[ny][nx] = Some((x, y));
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+        let (nx, ny) = prev[start.1][start.0]?;
+        let c = m.centre(nx, ny);
+        Some(DVec3::new(c.x, c.y, from.z))
+    }
+
+    /// Centres of the open cells next to `at`, in top-down maps.
+    pub fn open_neighbours(&self, at: DVec3) -> Vec<DVec3> {
+        let Some(m) = self.map.as_ref().filter(|_| !self.two_d) else {
+            return Vec::new();
+        };
+        let o = m.centre(0, 0);
+        let x = ((at.x - o.x) / maze::CELL + 0.5).floor() as isize;
+        let y = ((at.y - o.y) / maze::CELL + 0.5).floor() as isize;
+        let mut out = Vec::new();
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            let inside =
+                nx >= 0 && ny >= 0 && (nx as usize) < m.width() && (ny as usize) < m.rows.len();
+            if inside && m.rows[ny as usize][nx as usize] != '#' {
+                let c = m.centre(nx as usize, ny as usize);
+                out.push(DVec3::new(c.x, c.y, at.z));
+            }
+        }
+        out
+    }
+
     fn on_floor(&self, mut p: DVec3, r: f64, ground: &dyn Ground) -> DVec3 {
         if !self.falls && self.map.is_none() {
             return p;
@@ -340,11 +413,30 @@ impl Play {
             let a = self.rand() * std::f64::consts::TAU;
             let rr = self.rand();
             let along = |d: f64, a: f64| DVec3::new(d * a.cos(), d * a.sin(), 0.0);
+            let harmful = self.harms.get(k).copied().unwrap_or(false);
             let mut at = if let Some(c) = marks.get(i as usize) {
                 *c
             } else if !floors.is_empty() {
-                let j = (self.rand() * floors.len() as f64) as usize % floors.len();
-                floors[j]
+                // Random floor cells, but nothing harmful right next to the start.
+                let flat_start = DVec3::new(o.x, o.y, 0.0);
+                let mut pick = floors[0];
+                for _ in 0..12 {
+                    let j = (self.rand() * floors.len() as f64) as usize % floors.len();
+                    pick = floors[j];
+                    let lifted = if self.two_d {
+                        let rows = self.map.as_ref().map_or(0, |m| m.rows.len()) as f64;
+                        DVec3::new(pick.x, -pick.y + rows * maze::CELL, 0.0)
+                    } else {
+                        pick
+                    };
+                    let d = DVec3::new(lifted.x, lifted.y, 0.0).distance(flat_start);
+                    if !harmful || d > 20.0 {
+                        break;
+                    }
+                }
+                pick
+            } else if harmful && matches!(place, Place::Near | Place::Center) {
+                o + along(22.0 + rr * 10.0, a)
             } else {
                 o + match place {
                     Place::Scatter => along(12.0 + rr * 60.0, a),
@@ -527,6 +619,20 @@ impl Play {
                     self.quests[q].active = true;
                     let name = self.game.quest_name(q);
                     self.note(format!("new quest: {name}"));
+                    // A quest can always be finished: top up its targets if there aren't
+                    // enough left.
+                    let quest = self.game.quests[q];
+                    if matches!(quest.goal, Goal::Collect | Goal::Defeat | Goal::Reach) {
+                        let need = match quest.goal {
+                            Goal::Reach => 1,
+                            _ => quest.count as usize,
+                        };
+                        let have = self.alive(quest.target);
+                        if have < need {
+                            let place = self.game.kinds[quest.target].place;
+                            self.spawn(quest.target, (need - have) as u32, place, ground);
+                        }
+                    }
                 }
             }
             Effect::Shoot(k) => {
@@ -704,8 +810,14 @@ impl Play {
             let speed = kind.speed as f64 * pace;
             let turn = (self.rand() - 0.5) * 2.0 * dt;
             let jitter = self.rand();
+            // In mazes, chasers follow the corridors.
+            let pos = self.ents[i].pos;
+            let corridor = matches!(self.ents[i].motion, Motion::Chase | Motion::Swarm)
+                .then(|| self.path_step(pos, me))
+                .flatten()
+                .map(|n| n - pos);
             let e = &mut self.ents[i];
-            let to_me = me - e.pos;
+            let to_me = corridor.unwrap_or(me - e.pos);
             let dir = match e.motion {
                 Motion::Still => DVec3::ZERO,
                 Motion::Wander => {
@@ -770,6 +882,13 @@ impl Play {
                 flat(dir).normalize_or_zero() * speed * dt
             };
             e.pos += step;
+            // Nothing wanders off forever.
+            let from_start = e.pos - self.start;
+            if from_start.length() > 130.0 {
+                e.pos = self.start + from_start.normalize() * 130.0;
+                e.heading += std::f64::consts::PI;
+                e.vel = -e.vel;
+            }
             if falls || self.map.is_some() {
                 let p = e.pos;
                 let floored = self.on_floor(p, r, ground);
@@ -892,7 +1011,18 @@ impl Play {
                     if i == j || !self.ents[i].alive || !self.ents[j].alive {
                         continue;
                     }
-                    if self.ents[i].pos.distance(self.ents[j].pos) < ra + rb {
+                    let mut d = self.ents[i].pos - self.ents[j].pos;
+                    // Shots fly at the shooter's height; along the ground, aim is what counts.
+                    let shot = self.game.kinds[ka].role == Role::Shot
+                        || self.game.kinds[kb].role == Role::Shot;
+                    if shot && self.game.world.gravity != Gravity::Zero {
+                        if self.two_d {
+                            d.y *= 0.5;
+                        } else {
+                            d.z = 0.0;
+                        }
+                    }
+                    if d.length() < ra + rb {
                         let key = (self.ents[i].id, self.ents[j].id);
                         now.insert(key);
                         if !self.touching_pairs.contains(&key) {

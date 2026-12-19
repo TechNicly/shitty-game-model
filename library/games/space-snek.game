@@ -1,0 +1,15 @@
+title "space snek"
+tags arcade snake space tiny
+game
+world 3d asteroids zero fast
+player fly lives 1 speed 12
+trail deadly 4
+kind k0 pickup ball small still speed 0 count 8 place scatter
+kind k1 hazard spike medium wander speed 2 count 6 place scatter
+on touch player k0 do add score 1 grow remove second spawn k0 1 scatter ;
+on touch player trail do lose ;
+on touch player k1 do lose ;
+on score 15 do win ;
+end
+name k0 "space egg"
+name k1 "mine"

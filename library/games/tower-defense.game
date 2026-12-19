@@ -1,0 +1,18 @@
+title "defend the thing"
+tags defense tower waves survival shooter small
+game
+world 3d hills normal steady
+player walk lives 3 speed 10
+kind k0 goal box big still speed 0 count 1 place near
+kind k1 enemy box small chase speed 4 count 6 place edges
+kind k2 shot ball small still speed 40 count 0 place near
+on fire do shoot k2 ;
+on touch k2 k1 do remove second remove first add score 1 ;
+on touch player k1 do sub lives 1 ;
+on every 10 do spawn k1 4 edges ;
+on time 120 do win ;
+on dead do lose ;
+end
+name k0 "the thing"
+name k1 "invader"
+name k2 "dart"

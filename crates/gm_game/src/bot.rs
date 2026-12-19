@@ -5,7 +5,7 @@
 use glam::DVec3;
 
 use crate::lang::*;
-use crate::play::{Ground, Input, Outcome, Play, PlayerView};
+use crate::play::{Ground, Input, Outcome, Play, PlayerView, TALK_RANGE};
 
 /// What touching a kind does to you, read from the rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -15,17 +15,28 @@ struct Touch {
 }
 
 pub struct Bot {
+    /// The thing it's heading for, for debugging.
+    pub target: Option<usize>,
     last_talk: f64,
     last_fire: f64,
     heading: f64,
+    /// How often each npc kind has been talked to, so a giver who never gives is left alone.
+    asked: Vec<u32>,
+    /// (when, where) at the last stall check.
+    stall: (f64, DVec3),
+    sidestep_until: f64,
 }
 
 impl Default for Bot {
     fn default() -> Self {
         Self {
+            target: None,
             last_talk: -10.0,
             last_fire: -10.0,
             heading: 0.0,
+            asked: Vec::new(),
+            stall: (0.0, DVec3::splat(f64::MAX)),
+            sidestep_until: 0.0,
         }
     }
 }
@@ -89,10 +100,19 @@ impl Bot {
                 .min_by(|a, b| a.1.total_cmp(&b.1))
         };
 
-        // 1. Talk to anyone in range now and then: it starts quests.
-        if play.npc_in_range(me.pos).is_some() && play.time - self.last_talk > 2.0 {
-            input.interact = true;
-            self.last_talk = play.time;
+        // 1. Talk to whoever is comfortably in range now and then: it starts quests.
+        if self.asked.len() < g.kinds.len() {
+            self.asked.resize(g.kinds.len(), 0);
+        }
+        let close = play
+            .npc_in_range(me.pos)
+            .filter(|i| play.ents[*i].pos.distance(me.pos) < TALK_RANGE + play.player_radius - 1.5);
+        if let Some(i) = close {
+            if play.time - self.last_talk > 1.0 {
+                input.interact = true;
+                self.last_talk = play.time;
+                self.asked[play.ents[i].kind] += 1;
+            }
         }
 
         // 2. Pick a target.
@@ -106,7 +126,9 @@ impl Bot {
             .quests
             .iter()
             .enumerate()
-            .find(|(q, _)| !play.quests[*q].active && !play.quests[*q].done)
+            .find(|(q, quest)| {
+                !play.quests[*q].active && !play.quests[*q].done && self.asked[quest.giver] < 4
+            })
             .map(|(_, quest)| quest.giver);
         let mut fire_at: Option<usize> = None;
         let target = if let Some(quest) = active {
@@ -116,7 +138,7 @@ impl Bot {
                 fire_at = found.map(|(i, _)| i);
             }
             found.or_else(|| nearest(&|k| touch[k].good))
-        } else if let Some(giver) = untaken_giver.filter(|_| play.time - self.last_talk > 2.0) {
+        } else if let Some(giver) = untaken_giver {
             nearest(&|k| k == giver).or_else(|| nearest(&|k| touch[k].good))
         } else if let Some(t) = nearest(&|k| touch[k].good) {
             Some(t)
@@ -146,8 +168,13 @@ impl Bot {
                 .map(|(i, _)| i);
         }
 
+        self.target = target.map(|t| t.0);
         let mut dir = match target {
-            Some((i, _)) => play.ents[i].pos - me.pos,
+            // In a maze, follow the corridors instead of walking into walls.
+            Some((i, _)) => match play.path_step(me.pos, play.ents[i].pos) {
+                Some(next) => next - me.pos,
+                None => play.ents[i].pos - me.pos,
+            },
             None => {
                 self.heading += 0.01;
                 DVec3::new(self.heading.cos(), self.heading.sin(), 0.0)
@@ -191,7 +218,63 @@ impl Bot {
                 v
             }
         };
-        let d = flat(dir.normalize_or_zero() + away * 0.15);
+        // Side views: jump up to things above, and over things that hurt.
+        if g.world.dims == Dims::Two {
+            if let Some((i, _)) = target {
+                if play.ents[i].pos.y > me.pos.y + 1.5 {
+                    input.jump = true;
+                }
+            }
+            let ahead = dir.x.signum();
+            if play.ents.iter().any(|e| {
+                e.alive
+                    && touch[e.kind].bad
+                    && (e.pos.x - me.pos.x) * ahead > 0.0
+                    && (e.pos.x - me.pos.x).abs() < 9.0
+            }) {
+                input.jump = true;
+            }
+        }
+        // In mazes walls decide where you can go; only dodge what's right on top of you.
+        let dodge = if play.path_step(me.pos, me.pos + DVec3::X * 100.0).is_some() {
+            0.05
+        } else {
+            0.15
+        };
+        let mut d = flat(dir.normalize_or_zero() + away * dodge);
+        // Wanting to go and wanting to flee can cancel out. If it hasn't got anywhere for two
+        // seconds, sidestep for one.
+        if play.time - self.stall.0 > 2.0 {
+            if me.pos.distance(self.stall.1) < 1.0 {
+                self.sidestep_until = play.time + 1.0;
+            }
+            self.stall = (play.time, me.pos);
+        }
+        if play.time < self.sidestep_until {
+            let f = flat(dir).normalize_or(DVec3::X);
+            d = DVec3::new(-f.y, f.x, 0.0);
+        }
+        // In a maze with something nasty close, take the open neighbouring cell furthest from it.
+        if dodge < 0.1 {
+            let threat = play
+                .ents
+                .iter()
+                .filter(|e| e.alive && touch[e.kind].bad)
+                .map(|e| e.pos)
+                .min_by(|a, b| a.distance(me.pos).total_cmp(&b.distance(me.pos)));
+            if let Some(t) = threat.filter(|t| t.distance(me.pos) < 14.0) {
+                let ahead = me.pos + d.normalize_or_zero() * crate::maze::CELL;
+                if ahead.distance(t) < me.pos.distance(t) {
+                    if let Some(best) = play
+                        .open_neighbours(me.pos)
+                        .into_iter()
+                        .max_by(|a, b| a.distance(t).total_cmp(&b.distance(t)))
+                    {
+                        d = flat(best - me.pos);
+                    }
+                }
+            }
+        }
         (d.normalize_or_zero(), input)
     }
 }
@@ -217,6 +300,13 @@ pub fn simulate(play: &mut Play, ground: &dyn Ground, seconds: f64, idle: bool) 
     };
     let falls = play.game.world.gravity != Gravity::Zero && play.game.player.motion != PMove::Fly;
     let two_d = play.game.world.dims == Dims::Two;
+    let g = match play.game.world.gravity {
+        Gravity::Zero => 0.0,
+        Gravity::Low => 1.6,
+        Gravity::Normal => 9.8,
+        Gravity::Heavy => 20.0,
+    };
+    let mut vy = 0.0;
     let mut t = 0.0;
     while t < seconds && play.outcome == Outcome::Playing {
         let (dir, input) = if idle {
@@ -230,7 +320,20 @@ pub fn simulate(play: &mut Play, ground: &dyn Ground, seconds: f64, idle: bool) 
             me.facing = dir;
         }
         me.pos += me.vel * dt;
-        if falls {
+        if falls && two_d {
+            // Side views: fall, land on floors and walls, jump.
+            let floor = play.settle(me.pos, play.player_radius, ground).y;
+            let standing = me.pos.y <= floor + 0.05;
+            if standing && input.jump {
+                vy = (2.0 * g * 5.0_f64).sqrt();
+            }
+            vy -= g * dt;
+            me.pos.y += vy * dt;
+            if me.pos.y < floor {
+                me.pos.y = floor;
+                vy = 0.0;
+            }
+        } else if falls {
             // Stand on whatever is below, like the real physics would settle.
             let f = if two_d {
                 ground.floor(me.pos.x, 0.0)

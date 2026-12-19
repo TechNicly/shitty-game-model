@@ -1,0 +1,15 @@
+title "asteroid blaster"
+tags shooter space asteroids arcade small
+game
+world 3d asteroids zero fast
+player fly lives 3 speed 15
+kind k0 enemy ball big wander speed 3 count 8 place scatter
+kind k1 shot ball small still speed 50 count 0 place near
+on fire do shoot k1 ;
+on touch k1 k0 do remove second remove first add score 1 ;
+on touch player k0 do sub lives 1 ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "space rock"
+name k1 "laser"

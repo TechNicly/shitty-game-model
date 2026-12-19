@@ -1,0 +1,15 @@
+title "bullet hell lite"
+tags survival dodge space shooter small
+game
+world 3d empty zero fast
+player fly lives 3 speed 14
+kind k0 hazard ball small chase speed 6 count 4 place far
+kind k1 enemy spike big orbit speed 4 count 1 place center
+on every 4 do spawn k0 3 far ;
+on touch player k0 do sub lives 1 ;
+on touch player k1 do sub lives 1 ;
+on time 90 do win ;
+on dead do lose ;
+end
+name k0 "homing thing"
+name k1 "the boss"

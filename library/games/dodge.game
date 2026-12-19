@@ -1,0 +1,12 @@
+title "dodge it"
+tags survival dodge arcade tiny
+game
+world 3d empty normal fast
+player walk lives 3 speed 12
+kind k0 hazard ball medium bounce speed 8 count 6 place scatter
+on every 5 do spawn k0 2 edges ;
+on touch player k0 do sub lives 1 ;
+on time 60 do win ;
+on dead do lose ;
+end
+name k0 "bouncy ball"

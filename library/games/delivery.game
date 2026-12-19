@@ -1,0 +1,19 @@
+title "pizza delivery"
+tags delivery city driving quests small
+game
+world 3d city normal fast
+player walk lives 3 speed 14
+kind k0 npc tall medium still speed 0 count 1 place near
+kind k1 goal box medium still speed 0 count 3 place far
+kind k2 hazard box big wander speed 6 count 5 place scatter
+quest q0 reach k1 count 1 giver k0
+on talk k0 do say offer begin q0 ;
+on done q0 do say thanks add score 10 win ;
+on touch player k2 do sub lives 1 ;
+on time 180 do lose ;
+on dead do lose ;
+end
+name k0 "pizza boss"
+name k1 "customer's house"
+name k2 "car"
+line k0 offer "deliver this pizza. it's cold already so no rush. actually rush"

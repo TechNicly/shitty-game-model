@@ -1,0 +1,23 @@
+title "high noon-ish"
+tags western cowboys duel shooter dialogue medium
+game
+world 3d hills normal steady
+player walk lives 3 speed 10
+kind k0 npc tall medium still speed 0 count 1 place near
+kind k1 enemy tall medium patrol speed 4 count 5 place far
+kind k2 shot ball small still speed 50 count 0 place near
+kind k3 pickup ball small still speed 0 count 8 place scatter
+quest q0 defeat k1 count 5 giver k0
+on talk k0 do say offer begin q0 ;
+on fire do shoot k2 ;
+on touch k2 k1 do remove second remove first ;
+on touch player k1 do sub lives 1 ;
+on touch player k3 do remove second add score 1 ;
+on done q0 do say thanks win ;
+on dead do lose ;
+end
+name k0 "the sheriff's horse"
+name k1 "outlaw"
+name k2 "bullet"
+name k3 "gold nugget"
+line k0 offer "neigh. (the outlaws took the sheriff. there are 5 of them. neigh)"

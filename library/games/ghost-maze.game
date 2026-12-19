@@ -1,0 +1,18 @@
+title "ghost maze"
+tags maze arcade ghosts dots small classic
+game
+world 3d maze normal steady
+player walk lives 3 speed 9
+kind k0 pickup ball small still speed 0 count 40 place scatter
+kind k1 enemy ball medium chase speed 3 count 3 place far
+kind k2 pickup ball medium still speed 0 count 2 place scatter
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 respawn ;
+on touch player k2 do add score 5 remove second set k1 flee ;
+on every 15 do set k1 chase ;
+on cleared k0 do win ;
+on dead do lose ;
+end
+name k0 "dot"
+name k1 "ghost"
+name k2 "power pellet"

@@ -1,0 +1,17 @@
+title "deep sea grab"
+tags underwater ocean fish swim small
+game
+world 3d hills low slow
+player fly lives 3 speed 7
+kind k0 pickup ball small swarm speed 3 count 10 place scatter
+kind k1 enemy spike big chase speed 3 count 1 place far
+kind k2 hazard ball medium orbit speed 2 count 5 place scatter
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on touch player k2 do sub lives 1 ;
+on score 10 do win ;
+on dead do lose ;
+end
+name k0 "fish"
+name k1 "shark"
+name k2 "jellyfish"

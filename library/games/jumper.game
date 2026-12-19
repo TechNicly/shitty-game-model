@@ -1,0 +1,16 @@
+title "jumpy guy"
+tags platformer 2d jump coins classic small
+game
+world 2d blocks normal steady
+player platform lives 3 speed 8
+kind k0 pickup ball small still speed 0 count 15 place scatter
+kind k1 enemy box small patrol speed 3 count 4 place scatter
+kind k2 goal tall medium still speed 0 count 1 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 respawn ;
+on touch player k2 do win ;
+on dead do lose ;
+end
+name k0 "coin"
+name k1 "angry mushroom"
+name k2 "flag"

@@ -1,0 +1,15 @@
+title "ufo abduction"
+tags aliens ufo farm animals space small
+game
+world 3d hills normal steady
+player fly lives 3 speed 12
+kind k0 pickup ball medium wander speed 3 count 10 place scatter
+kind k1 enemy spike small chase speed 7 count 2 place far
+on touch player k0 do add score 1 remove second ;
+on touch player k1 do sub lives 1 ;
+on score 10 do win ;
+on time 120 do lose ;
+on dead do lose ;
+end
+name k0 "cow"
+name k1 "fighter jet"
