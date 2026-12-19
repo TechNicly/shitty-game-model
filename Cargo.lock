@@ -1796,6 +1796,24 @@ name = "gm_core"
 version = "0.1.0"
 
 [[package]]
+name = "gm_game"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "gm_laws",
+ "gm_math",
+ "gm_physics",
+ "gm_worldgen",
+]
+
+[[package]]
+name = "gm_gamemodel"
+version = "0.1.0"
+dependencies = [
+ "gm_game",
+]
+
+[[package]]
 name = "gm_governor"
 version = "0.1.0"
 

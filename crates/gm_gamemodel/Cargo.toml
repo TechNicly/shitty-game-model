@@ -1,0 +1,9 @@
+[package]
+name = "gm_gamemodel"
+description = "The game model: a small transformer trained on game programs that writes new ones, plus the scale model that decides how deep a game goes."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gm_game.workspace = true

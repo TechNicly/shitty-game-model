@@ -1,0 +1,13 @@
+[package]
+name = "gm_game"
+description = "The game language: games as small programs, the grammar that keeps them runnable, and the engine that plays them."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+gm_math.workspace = true
+gm_laws.workspace = true
+gm_physics.workspace = true
+gm_worldgen.workspace = true
