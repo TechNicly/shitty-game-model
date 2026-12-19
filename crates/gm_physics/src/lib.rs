@@ -1,11 +1,21 @@
 //! Starter physics: moves bodies one tick at a time under a world's laws.
 //!
-//! Every constant comes from [`gm_laws::Laws`], and the hard laws are enforced after every
-//! step. The full plan replaces this with local-frame islands, rapier collision, Kepler rails
-//! and Barnes-Hut gravity, keeping the same "laws in, enforced state out" shape.
+//! Every body is fully 3D: a precise position, a velocity and an orientation. The world's
+//! dimensions law decides how much of that is used. In a 3D world bodies move and rotate
+//! freely; in a 2D world the host holds them on the z = 0 plane and only lets them turn around
+//! the z axis. Every constant comes from [`gm_laws::Laws`], and the hard laws are enforced
+//! after every step.
+//!
+//! Axes: x is forward for an unrotated body, y is left, z is up (right-handed). 2D worlds live
+//! on the x/y plane.
+//!
+//! The full plan replaces this with local-frame islands, rapier collision, Kepler rails and
+//! Barnes-Hut gravity, keeping the same "laws in, enforced state out" shape.
 
-use glam::DVec3;
-use gm_laws::{enforce_velocity, GravityMode, HardLimits, Laws, PhysicsModel, Violation};
+use glam::{DQuat, DVec3};
+use gm_laws::{
+    enforce_velocity, Dimensions, GravityMode, HardLimits, Laws, PhysicsModel, Violation,
+};
 use gm_math::WorldPos;
 
 /// A moving body.
@@ -15,23 +25,123 @@ pub struct Body {
     pub pos: WorldPos,
     /// Velocity in m/s.
     pub vel: DVec3,
+    /// Which way it faces. Forward is `orientation * DVec3::X`, up is `orientation * DVec3::Z`.
+    pub orientation: DQuat,
     /// Movement smaller than one position unit (1/1024 m) carried over to the next tick, so
     /// slow bodies don't lose distance to rounding.
     carry: DVec3,
 }
 
 impl Body {
-    /// A body at rest at `pos`.
+    /// A body at rest at `pos`, facing +x.
     pub fn at(pos: WorldPos) -> Self {
         Self {
             pos,
             vel: DVec3::ZERO,
+            orientation: DQuat::IDENTITY,
             carry: DVec3::ZERO,
+        }
+    }
+
+    /// The direction the body faces.
+    pub fn forward(&self) -> DVec3 {
+        self.orientation * DVec3::X
+    }
+
+    /// The body's own up direction.
+    pub fn up(&self) -> DVec3 {
+        self.orientation * DVec3::Z
+    }
+}
+
+/// What a pilot asks for this tick. Axes run from -1 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Controls {
+    /// Forward (+) or reverse (-) thrust.
+    pub thrust: f64,
+    /// Turn left (+) or right (-) around the body's up axis.
+    pub yaw: f64,
+    /// Nose up (+) or down (-). Ignored in 2D worlds.
+    pub pitch: f64,
+    /// Roll right (+) or left (-) around the forward axis. Ignored in 2D worlds.
+    pub roll: f64,
+    /// Thrust against the current velocity.
+    pub brake: bool,
+}
+
+/// How strongly a body responds to controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handling {
+    /// Thrust acceleration in m/s^2.
+    pub accel: f64,
+    /// Turn rate in radians per second.
+    pub turn_rate: f64,
+}
+
+impl Default for Handling {
+    fn default() -> Self {
+        Self {
+            accel: 30.0,
+            turn_rate: 2.5,
         }
     }
 }
 
+/// Keeps only the rotation around the z axis, so the body lies flat on the x/y plane.
+pub fn flatten_to_plane(q: DQuat) -> DQuat {
+    let f = q * DVec3::X;
+    if f.x.abs() + f.y.abs() < 1e-9 {
+        // Pointing straight up or down: fall back to the body's up vector for the heading.
+        let u = q * DVec3::Z;
+        return DQuat::from_rotation_z((-u.y).atan2(-u.x));
+    }
+    DQuat::from_rotation_z(f.y.atan2(f.x))
+}
+
+/// Turns the body from `controls` and returns the acceleration they ask for (m/s^2).
+/// Pass the result to [`step`] as its input.
+pub fn pilot(
+    body: &mut Body,
+    laws: &Laws,
+    controls: &Controls,
+    handling: &Handling,
+    dt: f64,
+) -> DVec3 {
+    let turn = handling.turn_rate * dt * laws.time_scale.max(0.0);
+    let clamp = |v: f64| {
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let mut q = body.orientation * DQuat::from_rotation_z(clamp(controls.yaw) * turn);
+    if laws.dimensions == Dimensions::Three {
+        q = q
+            * DQuat::from_rotation_y(-clamp(controls.pitch) * turn)
+            * DQuat::from_rotation_x(clamp(controls.roll) * turn);
+    }
+    q = q.normalize();
+    if laws.dimensions == Dimensions::Two {
+        q = flatten_to_plane(q);
+    }
+    body.orientation = q;
+    let mut accel = q * DVec3::X * clamp(controls.thrust) * handling.accel;
+    if controls.brake {
+        accel -= body.vel.normalize_or_zero() * handling.accel;
+    }
+    accel
+}
+
 const UNIT: f64 = 1.0 / gm_math::UNITS_PER_METRE as f64;
+
+/// Which way uniform gravity pulls: -y in 2D (side-on view), -z in 3D (z is up).
+pub fn gravity_direction(laws: &Laws) -> DVec3 {
+    match laws.dimensions {
+        Dimensions::Two => DVec3::NEG_Y,
+        Dimensions::Three => DVec3::NEG_Z,
+    }
+}
 
 /// Advances `body` by one tick of `dt` seconds with `input` acceleration (m/s^2).
 /// Returns the hard laws that had to be enforced during the step.
@@ -45,7 +155,7 @@ pub fn step(
     let dt = dt * laws.time_scale.max(0.0);
     let before = body.vel;
     let gravity = match laws.gravity_mode {
-        GravityMode::Uniform => DVec3::new(0.0, -laws.gravity, 0.0),
+        GravityMode::Uniform => gravity_direction(laws) * laws.gravity,
         GravityMode::Off | GravityMode::NBody => DVec3::ZERO,
     };
     let mut vel = match laws.model {
@@ -82,6 +192,14 @@ pub fn step(
         violations.push(Violation::OutOfRange);
     }
     body.vel = vel;
+    if laws.dimensions == Dimensions::Two {
+        // 2D worlds live on the z = 0 plane, facing along it.
+        body.pos.cell[2] = 0;
+        body.pos.local[2] = 0;
+        body.carry.z = 0.0;
+        body.vel.z = 0.0;
+        body.orientation = flatten_to_plane(body.orientation);
+    }
     violations
 }
 
@@ -90,6 +208,13 @@ mod tests {
     use super::*;
 
     const DT: f64 = 1.0 / 60.0;
+
+    fn fly(body: &mut Body, laws: &Laws, c: Controls, ticks: usize) {
+        for _ in 0..ticks {
+            let input = pilot(body, laws, &c, &Handling::default(), DT);
+            step(body, laws, &HardLimits::default(), input, DT);
+        }
+    }
 
     #[test]
     fn space_keeps_momentum() {
@@ -102,6 +227,94 @@ mod tests {
         assert!((b.vel.x - 3.0).abs() < 1e-9);
         let x = b.pos.offset_from(&WorldPos::ORIGIN)[0];
         assert!((x - 30.0).abs() < 0.01, "{x}");
+    }
+
+    #[test]
+    fn three_d_worlds_fly_in_three_dimensions() {
+        let laws = Laws::realistic_space();
+        assert_eq!(laws.dimensions, Dimensions::Three);
+        let mut b = Body::at(WorldPos::ORIGIN);
+        // Pitch the nose up a quarter turn, then thrust: the body should climb along +z.
+        let quarter = (std::f64::consts::FRAC_PI_2 / Handling::default().turn_rate / DT) as usize;
+        fly(
+            &mut b,
+            &laws,
+            Controls {
+                pitch: 1.0,
+                ..Default::default()
+            },
+            quarter,
+        );
+        assert!(b.forward().z > 0.95, "{:?}", b.forward());
+        fly(
+            &mut b,
+            &laws,
+            Controls {
+                thrust: 1.0,
+                ..Default::default()
+            },
+            60,
+        );
+        let z = b.pos.offset_from(&WorldPos::ORIGIN)[2];
+        assert!(z > 10.0, "climbed only {z} m");
+        assert!(b.vel.z > 20.0);
+    }
+
+    #[test]
+    fn roll_changes_the_up_axis_in_three_d() {
+        let laws = Laws::realistic_space();
+        let mut b = Body::at(WorldPos::ORIGIN);
+        fly(
+            &mut b,
+            &laws,
+            Controls {
+                roll: 1.0,
+                ..Default::default()
+            },
+            20,
+        );
+        assert!(b.up().z < 0.99);
+    }
+
+    #[test]
+    fn two_d_worlds_stay_on_the_plane() {
+        let laws = Laws::arcade_2d();
+        let mut b = Body::at(WorldPos::ORIGIN);
+        b.pos.translate_metres([0.0, 0.0, 50.0]).unwrap();
+        b.orientation = DQuat::from_rotation_y(-0.7) * DQuat::from_rotation_x(0.4);
+        fly(
+            &mut b,
+            &laws,
+            Controls {
+                thrust: 1.0,
+                pitch: 1.0,
+                roll: 1.0,
+                yaw: 0.5,
+                ..Default::default()
+            },
+            120,
+        );
+        assert_eq!(b.pos.offset_from(&WorldPos::ORIGIN)[2], 0.0);
+        assert_eq!(b.vel.z, 0.0);
+        assert!(b.forward().z.abs() < 1e-9);
+        assert!((b.up().z - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn yaw_turns_in_both_modes() {
+        for laws in [Laws::arcade_2d(), Laws::realistic_space()] {
+            let mut b = Body::at(WorldPos::ORIGIN);
+            fly(
+                &mut b,
+                &laws,
+                Controls {
+                    yaw: 1.0,
+                    ..Default::default()
+                },
+                30,
+            );
+            assert!(b.forward().y > 0.5, "{:?}", laws.dimensions);
+        }
     }
 
     #[test]
@@ -137,12 +350,38 @@ mod tests {
     }
 
     #[test]
-    fn platformer_gravity_pulls_down() {
-        let laws = Laws::platformer();
+    fn nan_controls_are_ignored() {
+        let laws = Laws::realistic_space();
+        let mut b = Body::at(WorldPos::ORIGIN);
+        let a = pilot(
+            &mut b,
+            &laws,
+            &Controls {
+                thrust: f64::NAN,
+                yaw: f64::INFINITY,
+                ..Default::default()
+            },
+            &Handling::default(),
+            DT,
+        );
+        assert!(a.is_finite());
+        assert!(b.orientation.is_finite());
+    }
+
+    #[test]
+    fn gravity_pulls_down_in_each_mode() {
+        let mut platformer = Laws::platformer();
         let mut b = Body::at(WorldPos::ORIGIN);
         for _ in 0..30 {
-            step(&mut b, &laws, &HardLimits::default(), DVec3::ZERO, DT);
+            step(&mut b, &platformer, &HardLimits::default(), DVec3::ZERO, DT);
         }
         assert!(b.vel.y < 0.0);
+
+        platformer.dimensions = Dimensions::Three;
+        let mut b = Body::at(WorldPos::ORIGIN);
+        for _ in 0..30 {
+            step(&mut b, &platformer, &HardLimits::default(), DVec3::ZERO, DT);
+        }
+        assert!(b.vel.z < 0.0 && b.vel.y == 0.0);
     }
 }

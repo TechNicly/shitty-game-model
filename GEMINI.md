@@ -26,6 +26,9 @@ This repo is **shitty game model**: a custom Rust engine where a local game mode
 - `gm_core`: `Tick`, `TickClock` (exact fixed timestep, no drift).
 - `gm_governor`: `BudgetTree` (carve child quotas, charge, refund, remove subtree). Plain `&mut` for now.
 - `gm_laws`: `Laws`, presets, `LawRanges` with parent inheritance, hard-law enforcement.
-- `gm_physics`: one-body step that obeys laws and carries sub-millimetre motion between ticks.
-- `gm_app`: eframe/egui shell with a universe tree, laws panel and a flyable ship. Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI.
+- `gm_physics`: every body is fully 3D (position, velocity, orientation quaternion). `pilot` turns controls into rotation and thrust; `step` moves bodies under the laws. In 2D worlds the host holds bodies on the z = 0 plane and only allows rotation around z. Axes: x forward, y left, z up.
+- `gm_app`: eframe/egui shell with a universe tree, laws panel and a flyable ship. The world's dimensions law picks the view: `view3d` (chase camera, CPU perspective renderer) or `view2d` (top-down). Temporary: phase 4 moves the window to SDL3 and rendering to wgpu, keeping egui for UI and the same camera maths.
+
+## Dimensions rule
+The dimensions law is the single source of truth. Never build a feature that assumes 2D or 3D: read `laws.dimensions` and support both, with 3D as the core and 2D as a constraint on it.
 - `tools/lockcheck`: protected-file tripwire used by the pre-commit hook.

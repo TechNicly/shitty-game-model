@@ -16,7 +16,6 @@ pub struct World {
     pub ranges: LawRanges,
     pub limits: HardLimits,
     pub ship: Body,
-    pub heading: f64,
     pub violations: HashMap<Violation, u64>,
 }
 
@@ -62,10 +61,6 @@ impl Universe {
 
     pub fn world_mut(&mut self, id: WorldId) -> Option<&mut World> {
         self.worlds.get_mut(&id)
-    }
-
-    pub fn name(&self, id: WorldId) -> Option<&str> {
-        self.worlds.get(&id).map(|w| w.name.as_str())
     }
 
     pub fn exists(&self, id: WorldId) -> bool {
@@ -131,13 +126,14 @@ impl Universe {
 }
 
 fn new_world(name: &str, laws: Laws, ranges: LawRanges) -> World {
+    let mut ship = Body::at(WorldPos::ORIGIN);
+    ship.orientation = glam::DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
     World {
         name: name.to_string(),
         laws,
         ranges,
         limits: HardLimits::default(),
-        ship: Body::at(WorldPos::ORIGIN),
-        heading: std::f64::consts::FRAC_PI_2,
+        ship,
         violations: HashMap::new(),
     }
 }

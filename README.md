@@ -23,7 +23,10 @@ cargo run -p gm_app
 
 ## What you can do in the starter
 
-- **Fly:** W/S thrust, A/D turn, space to brake. Positions are integer cells plus millimetre fixed point, so you can fly arbitrarily far without jitter.
+- **Fly:** each world is 2D or 3D, set by its laws, and that decides everything: view, camera, controls and physics.
+  - **3D** (the default): chase camera, full 3D flight. W/S thrust, A/D yaw, up/down pitch, Q/E roll, space brake.
+  - **2D**: top-down view, ships held on the plane. W/S thrust, A/D turn, space brake.
+  - Positions are integer cells plus millimetre fixed point, so you can fly arbitrarily far without jitter.
 - **Laws panel (right):** presets (realistic space, arcade 2D, platformer, zero gravity) and dials for physics model, gravity, speed limit, time scale, drag and momentum. The hard laws (no NaN, speed limit, energy cap, world range) are always enforced, and the panel counts every correction.
 - **Universe (left):** `+` adds a child world carved out of its parent's budget, `x` deletes a world and everything inside it and returns the budget. Children inherit their parent's laws and can't exceed its speed limit. Keep nesting and the budget runs out gracefully.
 

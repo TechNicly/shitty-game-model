@@ -4,21 +4,22 @@
 //! with dials for each world, and a universe tree where every world is paid for out of its
 //! parent's budget. Only the selected world simulates; the rest stay frozen, which is the
 //! simplest form of the plan's world states.
+//!
+//! The world's dimensions law drives everything: a 3D world gets a chase camera and full 3D
+//! flight, a 2D world gets a top-down view with the ship held on the plane.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod universe;
+mod view2d;
+mod view3d;
 
-use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Sense, Stroke, Vec2};
-use glam::DVec3;
+use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Vec2};
 use gm_core::TickClock;
 use gm_laws::{Dimensions, GravityMode, Laws, PhysicsModel};
+use gm_physics::{Controls, Handling};
 use std::time::Instant;
 use universe::{Universe, WorldId};
-
-const THRUST: f64 = 30.0; // m/s^2
-const TURN_RATE: f64 = 3.0; // rad/s
-const GRID_METRES: f64 = 64.0; // divides the cell size exactly, so the grid never seams
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -43,6 +44,35 @@ struct App {
     status: String,
 }
 
+/// Reads the keyboard into controls for a world with the given dimensions.
+fn read_controls(i: &egui::InputState, dims: Dimensions) -> Controls {
+    let axis = |pos: bool, neg: bool| (pos as i32 - neg as i32) as f64;
+    match dims {
+        Dimensions::Two => Controls {
+            thrust: axis(
+                i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+                i.key_down(Key::S) || i.key_down(Key::ArrowDown),
+            ),
+            yaw: axis(
+                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+            ),
+            brake: i.key_down(Key::Space),
+            ..Default::default()
+        },
+        Dimensions::Three => Controls {
+            thrust: axis(i.key_down(Key::W), i.key_down(Key::S)),
+            yaw: axis(
+                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+            ),
+            pitch: axis(i.key_down(Key::ArrowUp), i.key_down(Key::ArrowDown)),
+            roll: axis(i.key_down(Key::E), i.key_down(Key::Q)),
+            brake: i.key_down(Key::Space),
+        },
+    }
+}
+
 impl App {
     fn new() -> Self {
         let universe = Universe::new();
@@ -62,43 +92,27 @@ impl App {
         let elapsed = now.duration_since(self.last_frame).as_nanos() as u64;
         self.last_frame = now;
         let steps = self.clock.advance(elapsed);
-
-        let typing = ctx.wants_keyboard_input();
-        let (fwd, back, left, right, brake) = ctx.input(|i| {
-            (
-                i.key_down(Key::W) || i.key_down(Key::ArrowUp),
-                i.key_down(Key::S) || i.key_down(Key::ArrowDown),
-                i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
-                i.key_down(Key::D) || i.key_down(Key::ArrowRight),
-                i.key_down(Key::Space),
-            )
-        });
         let dt = self.clock.dt_seconds();
-        if let Some(world) = self.universe.world_mut(self.selected) {
-            for _ in 0..steps {
-                let mut input = DVec3::ZERO;
-                if !typing {
-                    if left {
-                        world.heading += TURN_RATE * dt;
-                    }
-                    if right {
-                        world.heading -= TURN_RATE * dt;
-                    }
-                    let facing = DVec3::new(world.heading.cos(), world.heading.sin(), 0.0);
-                    if fwd {
-                        input += facing * THRUST;
-                    }
-                    if back {
-                        input -= facing * THRUST * 0.5;
-                    }
-                    if brake {
-                        input -= world.ship.vel.normalize_or_zero() * THRUST;
-                    }
-                }
-                let v = gm_physics::step(&mut world.ship, &world.laws, &world.limits, input, dt);
-                for violation in v {
-                    *world.violations.entry(violation).or_insert(0) += 1;
-                }
+        let typing = ctx.wants_keyboard_input();
+        let Some(world) = self.universe.world_mut(self.selected) else {
+            return;
+        };
+        let controls = if typing {
+            Controls::default()
+        } else {
+            ctx.input(|i| read_controls(i, world.laws.dimensions))
+        };
+        for _ in 0..steps {
+            let input = gm_physics::pilot(
+                &mut world.ship,
+                &world.laws,
+                &controls,
+                &Handling::default(),
+                dt,
+            );
+            let v = gm_physics::step(&mut world.ship, &world.laws, &world.limits, input, dt);
+            for violation in v {
+                *world.violations.entry(violation).or_insert(0) += 1;
             }
         }
     }
@@ -112,12 +126,20 @@ impl App {
             .max_height(ui.available_height() - 80.0)
             .show(ui, |ui| {
                 for (id, depth) in self.universe.walk() {
-                    let Some(name) = self.universe.name(id) else {
+                    let Some(world) = self.universe.world(id) else {
                         continue;
+                    };
+                    let dims = match world.laws.dimensions {
+                        Dimensions::Two => "2d",
+                        Dimensions::Three => "3d",
                     };
                     ui.horizontal(|ui| {
                         ui.add_space(depth as f32 * 14.0);
-                        let label = format!("{} {}", if depth == 0 { "◉" } else { "└" }, name);
+                        let label = format!(
+                            "{} {} ({dims})",
+                            if depth == 0 { "◉" } else { "└" },
+                            world.name
+                        );
                         if ui.selectable_label(id == self.selected, label).clicked() {
                             self.selected = id;
                         }
@@ -143,7 +165,7 @@ impl App {
                             ui.add(
                                 egui::ProgressBar::new(frac)
                                     .desired_width(140.0)
-                                    .text("child slots used"),
+                                    .text(format!("child slots used {:.0}%", frac * 100.0)),
                             );
                         });
                     }
@@ -189,15 +211,18 @@ impl App {
         ui.separator();
         let r = world.ranges;
         let l = &mut world.laws;
+        ui.label("dimensions");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut l.dimensions, Dimensions::Two, "2d")
+                .on_hover_text("top-down view, ships held on the plane");
+            ui.radio_value(&mut l.dimensions, Dimensions::Three, "3d")
+                .on_hover_text("chase camera, full 3D flight");
+        });
         ui.label("physics model");
         ui.horizontal(|ui| {
             ui.radio_value(&mut l.model, PhysicsModel::Realistic, "realistic");
             ui.radio_value(&mut l.model, PhysicsModel::Arcade, "arcade");
             ui.radio_value(&mut l.model, PhysicsModel::None, "none");
-        });
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut l.dimensions, Dimensions::Two, "2d");
-            ui.radio_value(&mut l.dimensions, Dimensions::Three, "3d");
         });
         ui.label("gravity");
         ui.horizontal(|ui| {
@@ -250,95 +275,45 @@ impl App {
     fn world_view(&mut self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 20));
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(8, 10, 18));
         let Some(world) = self.universe.world(self.selected) else {
             return;
         };
-        let center = rect.center();
-        let px = self.zoom;
-
-        // Grid that scrolls with the ship. Computed from the in-cell offset, so it stays
-        // precise however far the ship flies.
-        let local = world.ship.pos.local_metres();
-        let ox = local[0].rem_euclid(GRID_METRES) as f32 * px;
-        let oy = local[1].rem_euclid(GRID_METRES) as f32 * px;
-        let step = GRID_METRES as f32 * px;
-        if step > 6.0 {
-            let grid = Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 52));
-            let mut x = center.x - ox;
-            while x > rect.left() {
-                x -= step;
+        let ship = &world.ship;
+        let off = ship.pos.offset_from(&gm_math::WorldPos::ORIGIN);
+        let (mode, controls, place) = match world.laws.dimensions {
+            Dimensions::Two => {
+                view2d::draw(&painter, rect, ship, self.zoom);
+                (
+                    "2d top-down",
+                    "W/S thrust  A/D turn  space brake",
+                    format!(
+                        "distance from origin: {:.1} km",
+                        off[0].hypot(off[1]) / 1000.0
+                    ),
+                )
             }
-            while x < rect.right() {
-                painter.line_segment(
-                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                    grid,
-                );
-                x += step;
+            Dimensions::Three => {
+                let distance = (240.0 / self.zoom as f64).clamp(8.0, 400.0);
+                view3d::draw(&painter, rect, ship, distance);
+                let dist = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+                (
+                    "3d chase camera",
+                    "W/S thrust  A/D yaw  up/down pitch  Q/E roll  space brake",
+                    format!(
+                        "distance from origin: {:.1} km\nheight above plane: {:.1} m",
+                        dist / 1000.0,
+                        off[2]
+                    ),
+                )
             }
-            let mut y = center.y + oy;
-            while y > rect.top() {
-                y -= step;
-            }
-            while y < rect.bottom() {
-                painter.line_segment(
-                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-                    grid,
-                );
-                y += step;
-            }
-        }
-
-        // Origin marker, drawn relative to the camera (the ship).
-        let o = gm_math::WorldPos::ORIGIN.camera_relative_f32(&world.ship.pos);
-        let origin = center + Vec2::new(o[0] * px, -o[1] * px);
-        if rect.expand(20.0).contains(origin) {
-            painter.circle_stroke(
-                origin,
-                8.0,
-                Stroke::new(1.5_f32, Color32::from_rgb(90, 200, 140)),
-            );
-            painter.text(
-                origin + Vec2::new(10.0, -10.0),
-                Align2::LEFT_BOTTOM,
-                "origin",
-                FontId::proportional(12.0),
-                Color32::from_rgb(90, 200, 140),
-            );
-        }
-
-        // The ship.
-        let h = world.heading as f32;
-        let dir = Vec2::new(h.cos(), -h.sin());
-        let side = Vec2::new(-dir.y, dir.x);
-        let size = 14.0;
-        let ship = vec![
-            center + dir * size,
-            center - dir * size * 0.7 + side * size * 0.6,
-            center - dir * size * 0.4,
-            center - dir * size * 0.7 - side * size * 0.6,
-        ];
-        painter.add(egui::Shape::convex_polygon(
-            ship,
-            Color32::from_rgb(230, 200, 90),
-            Stroke::new(1.0_f32, Color32::WHITE),
-        ));
-        let v = world.ship.vel;
-        let vel_end = center + Vec2::new(v.x as f32, -(v.y as f32)) * px * 0.5;
-        painter.line_segment(
-            [center, vel_end],
-            Stroke::new(1.0_f32, Color32::from_rgb(120, 170, 255)),
-        );
-
-        // Readout.
-        let off = world.ship.pos.offset_from(&gm_math::WorldPos::ORIGIN);
+        };
         let text = format!(
-            "world: {}\nspeed: {:.2} m/s (limit {:.0})\ndistance from origin: {:.1} km\ncell: {:?}\ntick: {}\n\nW/S thrust  A/D turn  space brake",
+            "world: {} ({mode})\nspeed: {:.2} m/s (limit {:.0})\n{place}\ncell: {:?}\ntick: {}\n\n{controls}",
             world.name,
-            world.ship.vel.length(),
+            ship.vel.length(),
             world.laws.speed_limit,
-            (off[0].hypot(off[1])) / 1000.0,
-            world.ship.pos.cell,
+            ship.pos.cell,
             self.clock.tick().0,
         );
         painter.text(
