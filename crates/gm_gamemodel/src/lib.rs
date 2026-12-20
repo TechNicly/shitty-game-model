@@ -36,7 +36,97 @@ pub struct Reading {
     pub nouns: Vec<String>,
     /// A size word pushed depth: +1 bigger, -1 smaller.
     pub size: i32,
+    /// Things the prompt says what to do with: "collect bananas" (pickup), "avoid tacos"
+    /// (enemy), "talk to the hermit" (npc).
+    pub wants: Vec<(String, Role)>,
 }
+
+/// Where a game happens, not a thing in it: "a cave level in the desert" names no cave.
+const SETTINGS: &[&str] = &[
+    "level",
+    "levels",
+    "cave",
+    "caves",
+    "desert",
+    "haunted",
+    "house",
+    "mansion",
+    "island",
+    "city",
+    "space",
+    "maze",
+    "map",
+    "world",
+    "wasteland",
+    "farm",
+    "moon",
+    "block",
+    "forest",
+    "ocean",
+    "underwater",
+    "station",
+    "dungeon",
+    "castle",
+    "sewer",
+    "office",
+    "school",
+    "mall",
+    "town",
+    "village",
+    "street",
+    "road",
+    "jungle",
+    "swamp",
+    "arctic",
+    "volcano",
+    "planet",
+    "base",
+    "bunker",
+    "temple",
+    "tomb",
+    "prison",
+    "hospital",
+    "kitchen",
+    "garden",
+    "beach",
+    "mountain",
+    "sky",
+    "lab",
+    "factory",
+    "ship",
+    "spaceship",
+    "tower",
+    "west",
+    "future",
+];
+
+/// Verbs that say what a thing is for, and the role that follows from them.
+const VERBS: &[(&str, Role)] = &[
+    ("collect", Role::Pickup),
+    ("catch", Role::Pickup),
+    ("find", Role::Pickup),
+    ("get", Role::Pickup),
+    ("grab", Role::Pickup),
+    ("gather", Role::Pickup),
+    ("eat", Role::Pickup),
+    ("steal", Role::Pickup),
+    ("harvest", Role::Pickup),
+    ("avoid", Role::Enemy),
+    ("dodge", Role::Enemy),
+    ("escape", Role::Enemy),
+    ("fight", Role::Enemy),
+    ("kill", Role::Enemy),
+    ("shoot", Role::Enemy),
+    ("defeat", Role::Enemy),
+    ("hunt", Role::Enemy),
+    ("survive", Role::Enemy),
+    ("talk", Role::Npc),
+    ("meet", Role::Npc),
+    ("help", Role::Npc),
+    ("save", Role::Npc),
+    ("rescue", Role::Npc),
+    ("protect", Role::Npc),
+];
 
 const STOP: &[&str] = &[
     "a",
@@ -268,7 +358,9 @@ pub fn read_prompt(prompt: &str, known: &dyn Fn(&str) -> bool) -> Reading {
             }
         }
         let is_genre = names_genre || GENRES.contains(&w.as_str()) || GENRES.contains(&s.as_str());
+        let is_setting = SETTINGS.contains(&w.as_str());
         if !is_genre
+            && !is_setting
             && !STOP.contains(&w.as_str())
             && !BIGGER.contains(&w.as_str())
             && !SMALLER.contains(&w.as_str())
@@ -279,7 +371,28 @@ pub fn read_prompt(prompt: &str, known: &dyn Fn(&str) -> bool) -> Reading {
             r.nouns.push(s);
         }
     }
+    // "collect bananas and avoid tacos": the first noun after a verb takes its role.
+    for (i, w) in ws.iter().enumerate() {
+        let Some((_, role)) = VERBS.iter().find(|(v, _)| v == w) else {
+            continue;
+        };
+        if let Some(n) = ws[i + 1..]
+            .iter()
+            .take(4)
+            .map(|x| singular(x))
+            .find(|x| r.nouns.contains(x))
+        {
+            if !r.wants.iter().any(|(m, _)| *m == n) {
+                r.wants.push((n, *role));
+            }
+        }
+    }
     r
+}
+
+/// Does a kind with role `have` serve a thing the prompt wants as `want`?
+fn serves(have: Role, want: Role) -> bool {
+    have == want || (want == Role::Enemy && have == Role::Hazard)
 }
 
 /// A made game and how it was made.
@@ -447,66 +560,130 @@ impl GameModel {
     /// back as a note and the model tries again. The first that passes is kept, else the
     /// least broken.
     pub fn make_with(&self, prompt: &str, seed: u64, effort: Effort) -> Made {
-        let reading = read_prompt(prompt, &|t| self.knows_tag(t));
+        let mut reading = read_prompt(prompt, &|t| self.knows_tag(t));
+        // Games from games: a prompt with few tags borrows the company its tags keep in the
+        // library, so "shitty fallout" conditions like the library's fallout game does.
+        let mut notes = Vec::new();
+        if (1..3).contains(&reading.tags.len()) {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for (_, g) in &self.library.games {
+                if g.tags.iter().any(|t| reading.tags.contains(t)) {
+                    for t in &g.tags {
+                        if !reading.tags.contains(t)
+                            && !BIGGER.contains(&t.as_str())
+                            && !SMALLER.contains(&t.as_str())
+                        {
+                            *counts.entry(t.clone()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let mut extra: Vec<(String, usize)> = counts.into_iter().collect();
+            extra.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let extra: Vec<String> = extra.into_iter().take(5).map(|(t, _)| t).collect();
+            if !extra.is_empty() {
+                notes.push(format!(
+                    "borrowed tags from library games tagged {:?}: {:?}",
+                    reading.tags, extra
+                ));
+                reading.tags.extend(extra);
+            }
+        }
         let base = self.scale.depth(&reading.tags);
         let idx = (base as i32 + reading.size.clamp(-2, 2)).clamp(0, 3) as usize;
         let depth = Depth::ALL[idx];
-        let mut notes = Vec::new();
         let mut rng = Rng(seed ^ 0x6a09_e667_f3bc_c908);
-        let mut game = None;
-        if let Some(t) = &self.trained {
-            let mut best: Option<(usize, Game)> = None;
-            for attempt in 0..effort.game_tries.max(1) as u64 {
-                match write(t, &reading.tags, depth, seed.wrapping_add(attempt * 7919)) {
-                    Ok(g) => {
-                        let story = gm_game::check::story(&g);
-                        if story.ok() {
-                            notes.push(format!(
-                                "attempt {}: story checks out ({} of {} quests finishable, {} of {} npcs talk)",
-                                attempt + 1,
-                                story.quests_ok,
-                                story.quests,
-                                story.npcs_talk,
-                                story.npcs
-                            ));
-                            best = Some((0, g));
-                            break;
-                        }
-                        notes.push(format!(
-                            "attempt {}: story check failed: {}",
-                            attempt + 1,
-                            story.broken.join("; ")
-                        ));
-                        if best.as_ref().map_or(true, |(n, _)| story.broken.len() < *n) {
-                            best = Some((story.broken.len(), g));
-                        }
-                    }
-                    Err(e) => notes.push(format!("attempt {}: {e}", attempt + 1)),
-                }
-            }
-            game = best.map(|(_, g)| g);
-        } else {
-            notes.push("no trained game model yet; run training first".into());
-        }
-        let by_model = game.is_some();
-        let mut game = match game {
-            Some(g) => g,
-            None => self.fallback(&reading, &mut rng),
-        };
-        self.name_things(&mut game, &reading, &mut rng);
-        game.title = title_for(prompt);
-        let mut tags = reading.tags.clone();
-        tags.push(depth.word().to_string());
-        game.tags = tags;
         let wants_map = prompt
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
             .any(|w| MAP_WORDS.contains(&w));
-        if wants_map && game.world.terrain != Terrain::Maze {
-            game.world.terrain = Terrain::Maze;
-            notes.push("the prompt asks for a level, so it's played on a drawn map".into());
+        // Shape a written game for this prompt: names, title, tags, and a map if it needs one.
+        let finish =
+            |g: &mut Game, rng: &mut Rng, notes: &mut Vec<String>, seed: u64| -> Option<Map> {
+                self.name_things(g, &reading, rng);
+                g.title = title_for(prompt);
+                let mut tags = reading.tags.clone();
+                tags.push(depth.word().to_string());
+                g.tags = tags;
+                if wants_map && g.world.terrain != Terrain::Maze {
+                    g.world.terrain = Terrain::Maze;
+                    notes.push("the prompt asks for a level, so it's played on a drawn map".into());
+                }
+                self.draw_map(g, seed, effort.map_tries, notes)
+            };
+        // The loop: write, story-check, draw the map, then have the bot play it. A game the bot
+        // can't win goes back with the reason and the model writes another. Fewest problems wins.
+        let mut best: Option<(usize, Game, Option<Map>)> = None;
+        if let Some(t) = &self.trained {
+            for attempt in 0..effort.game_tries.max(1) as u64 {
+                let try_seed = seed.wrapping_add(attempt * 7919);
+                let mut g = match write(t, &reading.tags, depth, try_seed) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        notes.push(format!("attempt {}: {e}", attempt + 1));
+                        continue;
+                    }
+                };
+                let mut problems = gm_game::check::story(&g).broken;
+                // Things the prompt wants as pickups, enemies or npcs need a kind to be.
+                let missing: Vec<String> = reading
+                    .wants
+                    .iter()
+                    .filter(|(_, want)| !g.kinds.iter().any(|k| serves(k.role, *want)))
+                    .map(|(n, want)| format!("{n} as {}", want.word()))
+                    .collect();
+                if !missing.is_empty() {
+                    problems.push(format!("no place for {}", missing.join(", ")));
+                }
+                let map = if problems.is_empty() {
+                    let map = finish(&mut g, &mut rng, &mut notes, try_seed);
+                    let idle = bench::playtest(&g, map.clone(), true, try_seed).map(|x| x.0);
+                    if !bench::losable(&g, idle) {
+                        problems.push("it can't be lost".into());
+                    }
+                    match bench::playtest(&g, map.clone(), false, try_seed) {
+                        Some((gm_game::Outcome::Won, secs, quests)) => notes.push(format!(
+                            "attempt {}: story checks out and the bot won in {secs:.0}s ({quests} quests)",
+                            attempt + 1
+                        )),
+                        Some((o, secs, _)) => problems.push(format!("the bot couldn't win ({o:?} after {secs:.0}s)")),
+                        None => problems.push("it crashed when played".into()),
+                    }
+                    map
+                } else {
+                    None
+                };
+                if !problems.is_empty() {
+                    notes.push(format!("attempt {}: {}", attempt + 1, problems.join("; ")));
+                }
+                let n = problems.len();
+                if best.as_ref().map_or(true, |(b, _, _)| n < *b) {
+                    best = Some((n, g, map));
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+        } else {
+            notes.push("no trained game model yet; run training first".into());
         }
-        let map = self.draw_map(&game, seed, effort.map_tries, &mut notes);
+        let by_model = best.is_some();
+        let (mut game, map) = match best {
+            // A game that failed before being shaped still needs names, tags and its map.
+            Some((n, mut g, m)) if n > 0 && g.title.is_empty() => {
+                let m2 = finish(&mut g, &mut rng, &mut notes, seed);
+                (g, m.or(m2))
+            }
+            Some((_, g, m)) => (g, m),
+            None => {
+                let mut g = self.fallback(&reading, &mut rng);
+                let m = finish(&mut g, &mut rng, &mut notes, seed);
+                (g, m)
+            }
+        };
+        if game.title.is_empty() {
+            game.title = title_for(prompt);
+        }
         let (closest, novelty) = self.closest(&game);
         Made {
             game,
@@ -602,9 +779,20 @@ impl GameModel {
                 .unwrap_or(9);
             (p, std::cmp::Reverse(g.kinds[*k].count))
         });
+        // Nouns the prompt gave a job ("collect bananas") go to a kind with that job.
+        let mut placed: Vec<String> = Vec::new();
+        for (n, want) in &reading.wants {
+            if let Some(&k) = order
+                .iter()
+                .find(|k| serves(g.kinds[**k].role, *want) && g.names[**k].is_none())
+            {
+                g.names[k] = Some(n.clone());
+                placed.push(n.clone());
+            }
+        }
         // Nouns the library knows go to a kind with their usual role.
         let mut left: Vec<String> = Vec::new();
-        for n in &reading.nouns {
+        for n in reading.nouns.iter().filter(|n| !placed.contains(n)) {
             let slot = self.role_of(n).and_then(|role| {
                 order
                     .iter()

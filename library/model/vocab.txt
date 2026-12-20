@@ -164,6 +164,7 @@ t:city
 t:classic
 t:coins
 t:collect
+t:collecting
 t:comedy
 t:cops
 t:cowboys
@@ -179,6 +180,7 @@ t:dots
 t:dragons
 t:driving
 t:duel
+t:enemies
 t:explore
 t:fallout
 t:fantasy
@@ -189,6 +191,7 @@ t:garden
 t:ghosts
 t:gravity
 t:guards
+t:gvgai
 t:heist
 t:herding
 t:horror

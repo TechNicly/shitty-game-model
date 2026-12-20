@@ -94,6 +94,7 @@ fn main() {
         Some("bench") => {
             let n = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(40);
             let seed = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2026);
+            let tier: u8 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
             let m = GameModel::load(&dir);
             if !m.ready() {
                 eprintln!(
@@ -102,7 +103,7 @@ fn main() {
                 );
             }
             let t0 = Instant::now();
-            let rows = bench::run(&m, n, seed, |r| {
+            let rows = bench::run(&m, n, seed, tier, |r| {
                 println!(
                     "{} {:50} {}",
                     if r.pass() { "pass" } else { "FAIL" },
@@ -111,13 +112,19 @@ fn main() {
                 );
             });
             let header = format!(
-                "# benchmark\n\n{} random prompts, seed {}, library of {} games, {:.0}s. made by `cargo run -p gm_gamemodel --release -- bench {} {}`. the bot plays on flat ground and steers the player directly.",
+                "# benchmark\n\n{} random prompts, seed {}, quality tier {} ({} game tries, {} map draws), trained on {} library + {} corpus games, map model {}, {:.0}s. made by `cargo run -p gm_gamemodel --release -- bench {} {} {}`.\n\nhow to read it: while writing each game, the model story-checks it and has the bot play it, and retries on failure (that's the product's loop). the benchmark then plays every game again with a different seed, so a pass means it held up in a second, independent playthrough. the bot steers the player directly: it proves a game can be won, not that it's fun.",
                 n,
                 seed,
+                tier,
+                gm_gamemodel::Effort::tier(tier).game_tries,
+                gm_gamemodel::Effort::tier(tier).map_tries,
                 m.library.games.len(),
+                m.library.corpus.len(),
+                if m.maps.is_some() { "loaded" } else { "not trained yet (carved mazes)" },
                 t0.elapsed().as_secs_f32(),
                 n,
-                seed
+                seed,
+                tier
             );
             let text = bench::report(&rows, &header);
             let out = dir.parent().unwrap_or(&dir).join("docs").join("BENCH.md");

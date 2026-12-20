@@ -131,7 +131,8 @@ impl Row {
     }
 }
 
-fn play(
+/// Plays a game headless with the bot (or idle) for four minutes: outcome, seconds, quests.
+pub fn playtest(
     g: &Game,
     map: Option<gm_game::maze::Map>,
     idle: bool,
@@ -152,7 +153,7 @@ fn play(
 }
 
 /// Can this game be lost at all, by an idle player or by its rules?
-fn losable(g: &Game, idle: Option<Outcome>) -> bool {
+pub fn losable(g: &Game, idle: Option<Outcome>) -> bool {
     if idle == Some(Outcome::Lost) {
         return true;
     }
@@ -178,15 +179,26 @@ fn losable(g: &Game, idle: Option<Outcome>) -> bool {
 }
 
 /// Runs the benchmark over `n` prompts.
-pub fn run(model: &GameModel, n: usize, seed: u64, mut each: impl FnMut(&Row)) -> Vec<Row> {
+/// Runs the benchmark over `n` prompts at quality tier `tier` (how hard the models iterate).
+pub fn run(
+    model: &GameModel,
+    n: usize,
+    seed: u64,
+    tier: u8,
+    mut each: impl FnMut(&Row),
+) -> Vec<Row> {
     let mut rng = Rng(seed);
     let mut rows = Vec::new();
     for i in 0..n {
         let p = prompt(&mut rng);
-        let made = model.make(&p, seed.wrapping_add(i as u64 * 104729));
+        let made = model.make_with(
+            &p,
+            seed.wrapping_add(i as u64 * 104729),
+            crate::Effort::tier(tier),
+        );
         let g = &made.game;
-        let bot = play(g, made.map.clone(), false, i as u64);
-        let idle = play(g, made.map.clone(), true, i as u64);
+        let bot = playtest(g, made.map.clone(), false, i as u64 + 1);
+        let idle = playtest(g, made.map.clone(), true, i as u64 + 1);
         let runs = bot.is_some() && idle.is_some();
         let winnable = bot.is_some_and(|b| b.0 == Outcome::Won);
         let names: Vec<String> = g.names.iter().flatten().cloned().collect();
